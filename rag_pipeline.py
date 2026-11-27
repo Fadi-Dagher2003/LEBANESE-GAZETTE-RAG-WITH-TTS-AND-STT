@@ -1,0 +1,786 @@
+import re
+import io
+import numpy as np
+import unicodedata
+import pandas as pd
+from typing import TypedDict, Annotated
+from rank_bm25 import BM25Okapi
+from sentence_transformers import CrossEncoder
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_chroma import Chroma
+from langchain_core.documents import Document
+from langchain_groq import ChatGroq
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
+from langchain_core.output_parsers import StrOutputParser
+from langchain_ollama import ChatOllama
+
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+import sqlite3
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+from config import (
+    GROQ_API_KEY, LLM_PROVIDERS, DEFAULT_LLM,
+    EMBEDDING_MODELS, DEFAULT_EMBEDDING,
+    RERANKER_MODEL, CHROMA_DIR, COLLECTION_NAME, TOP_K, TOTAL_CANDIDATES,
+)
+
+
+# ============================================================
+# ARABIC NORMALIZATION + TOKENIZER
+# ============================================================
+ARABIC_DIACRITICS = re.compile(r"[\u064B-\u065F\u0670]")
+
+STOPWORDS = {
+    "a","an","and","are","as","at","be","by","for","from","has","he","in",
+    "is","it","its","of","on","that","the","to","was","were","what","when",
+    "where","which","who","will","with",
+}
+
+
+def normalize_arabic(text: str) -> str:
+    text = ARABIC_DIACRITICS.sub("", text)
+    text = re.sub(r"[أإآ]", "ا", text)
+    text = re.sub(r"[ى]", "ي", text)
+    text = re.sub(r"[ة]", "ه", text)
+    text = unicodedata.normalize("NFKC", text)
+    arabic_digits = "٠١٢٣٤٥٦٧٨٩"
+    text = text.translate(str.maketrans(arabic_digits, "0123456789"))
+    return text
+
+
+def tokenize(text):
+    text = text.lower()
+    text = normalize_arabic(text)
+    return [
+        t for t in re.findall(r"\b[\w\u0600-\u06FF]+\b", text)
+        if t not in STOPWORDS
+    ]
+
+
+# ============================================================
+# EMBEDDING MODEL CACHE
+# ============================================================
+_emb_cache = {}
+
+
+def _get_embedding_model(model_key: str):
+    if model_key not in _emb_cache:
+        model_name = EMBEDDING_MODELS.get(
+            model_key, EMBEDDING_MODELS[DEFAULT_EMBEDDING]
+        )
+        _emb_cache[model_key] = HuggingFaceEmbeddings(
+            model_name=model_name,
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 16},
+            query_encode_kwargs={
+                "prompt": "Represent this sentence for searching relevant passages: ",
+            },
+            cache_folder="./models",
+        )
+    return _emb_cache[model_key]
+
+
+# ============================================================
+# RERANKER
+# ============================================================
+_reranker = CrossEncoder(RERANKER_MODEL, device="cpu")
+
+
+# ============================================================
+# ACTIVE STATE
+# ============================================================
+_state = {
+    "collection": None,
+    "embedding_model_key": None,
+    "vectorstore": None,
+    "chunks": None,
+    "bm25": None,
+}
+
+
+def set_active_collection(
+    collection_name: str,
+    embedding_model_key: str = DEFAULT_EMBEDDING,
+):
+    print(f"Loading embedding model: {embedding_model_key}...")
+    emb = _get_embedding_model(embedding_model_key)
+    
+    _state["vectorstore"] = Chroma(
+        persist_directory=CHROMA_DIR,
+        collection_name=collection_name,
+        embedding_function=emb,
+    )
+    
+    # ✅ PAGINATED FETCH TO AVOID SQLITE LIMIT
+    print(f"Loading chunks from '{collection_name}' in batches...")
+    all_chunks = []
+    batch_size = 5000
+    offset = 0
+    
+    # Get total count safely
+    total_chunks = _state["vectorstore"]._collection.count()
+    
+    while offset < total_chunks:
+        # Fetch a safe batch
+        data = _state["vectorstore"].get(
+            limit=batch_size,
+            offset=offset,
+            include=["documents", "metadatas"]
+        )
+        
+        # Convert to Document objects
+        for i in range(len(data["ids"])):
+            all_chunks.append(Document(
+                page_content=data["documents"][i],
+                metadata=data["metadatas"][i]
+            ))
+        
+        offset += batch_size
+        print(f"  Loaded {min(offset, total_chunks)} / {total_chunks} chunks...")
+
+    _state["chunks"] = all_chunks
+
+    # Build BM25 Index safely
+    if _state["chunks"]:
+        print("Building BM25 index...")
+        _state["bm25"] = BM25Okapi([tokenize(c.page_content) for c in _state["chunks"]])
+    else:
+        print("⚠️ WARNING: Collection is empty!")
+        _state["bm25"] = None
+
+    _state["collection"] = collection_name
+    _state["embedding_model_key"] = embedding_model_key
+    print(f"✅ Successfully loaded collection '{collection_name}' with {len(all_chunks)} chunks.")
+
+
+set_active_collection(COLLECTION_NAME, DEFAULT_EMBEDDING)
+
+
+# ============================================================
+# LLM CACHE
+# ============================================================
+_llm_cache = {}
+
+
+def _get_llm(temperature: float, llm_key: str = DEFAULT_LLM):
+    cache_key = (round(temperature, 2), llm_key)
+    if cache_key not in _llm_cache:
+        cfg = LLM_PROVIDERS.get(llm_key, LLM_PROVIDERS[DEFAULT_LLM])
+        provider = cfg.get("provider", "groq")
+        model_name = cfg["model"]
+
+        if provider == "ollama":
+            # Initialize local Ollama model
+            _llm_cache[cache_key] = ChatOllama(
+                model=model_name,
+                temperature=temperature,
+            )
+        else:
+            # Default to Groq cloud model
+            _llm_cache[cache_key] = ChatGroq(
+                api_key=GROQ_API_KEY,
+                model=model_name,
+                temperature=temperature,
+            )
+    return _llm_cache[cache_key]
+
+
+# ============================================================
+# RETRIEVAL
+# ============================================================
+def _bm25_search(query, max_k=TOTAL_CANDIDATES):
+    tokens = tokenize(query) or re.findall(r"[\u0600-\u06FF\w]+", query.lower())
+    scores = _state["bm25"].get_scores(tokens)
+    top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:max_k]
+    return [_state["chunks"][i] for i in top if scores[i] > 0]
+
+
+def hybrid_rerank_search(query, top_n=TOP_K):
+    # Direct table lookup: "table 1" → return that chunk
+    table_nums = re.findall(r"table\s*(\d+)", query.lower())
+    if table_nums:
+        matched, seen_hashes = [], set()
+        for c in _state["chunks"]:
+            if c.metadata.get("content_type") != "table":
+                continue
+            if any(f"[TABLE {n}]" in c.page_content for n in table_nums):
+                h = c.metadata.get("content_hash") or id(c)
+                if h not in seen_hashes:
+                    seen_hashes.add(h)
+                    matched.append((c, 1.0))
+        if matched:
+            return matched[:top_n]
+
+    seen, candidates = set(), []
+    for d in _bm25_search(query):
+        k = d.metadata.get("content_hash")
+        if k not in seen:
+            seen.add(k)
+            candidates.append(d)
+
+    need = max(0, TOTAL_CANDIDATES - len(candidates))
+    if need > 0:
+        for d in _state["vectorstore"].similarity_search(
+            query, k=need + len(candidates)
+        ):
+            if len(candidates) >= TOTAL_CANDIDATES:
+                break
+            k = d.metadata.get("content_hash")
+            if k not in seen:
+                seen.add(k)
+                candidates.append(d)
+
+    if not candidates:
+        return []
+
+    pairs = [(query, d.page_content) for d in candidates]
+    raw = _reranker.predict(pairs)
+    probs = 1 / (1 + np.exp(-np.array(raw)))
+    ranked = sorted(zip(candidates, probs), key=lambda x: x[1], reverse=True)
+    return [(d, float(s)) for d, s in ranked[:top_n]]
+
+
+def _build_context(results):
+    parts = []
+    for d, _ in results:
+        meta = d.metadata
+        url = meta.get("source_url") or meta.get("source")
+        title = meta.get("source_name", "document")
+        page = meta.get("page", "?")
+
+        if url and url.startswith("http"):
+            citation = f"[{title}, page {page} — {url}]"
+        else:
+            citation = f"[{title}, page {page}]"
+
+        parts.append(f"{citation} {d.page_content}")
+    return "\n\n---\n\n".join(parts)
+
+# ============================================================
+# GRAPH STATE
+# ============================================================
+class RAGState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+    context: str
+    search_query: str
+    use_expansion: bool
+    top_k: int
+    temperature: float
+    llm_key: str
+    intent: str
+    chart_data: dict
+    computed_result: str
+    debug: dict
+
+
+# ============================================================
+# SAFE EXPRESSION EVALUATION
+# ============================================================
+_EXPR_BLACKLIST = re.compile(
+    r"(__|import|exec|eval\(|open\(|os\.|sys\.|globals|locals|input\(|"
+    r"subprocess|requests|getattr|setattr|delattr|compile|memoryview|"
+    r"breakpoint|help\(|exit|quit|\bwhile\b|\bfor\b|lambda)",
+    re.IGNORECASE,
+)
+
+
+def _safe_eval(expression: str, df: pd.DataFrame):
+    """Evaluate a pandas expression with no builtins. Raises on anything suspicious."""
+    expression = expression.strip().strip("`").rstrip(";").strip()
+    if not expression or len(expression) > 800:
+        raise ValueError("Expression missing or too long.")
+    if _EXPR_BLACKLIST.search(expression):
+        raise ValueError("Expression contains disallowed constructs.")
+    return eval(expression, {"df": df, "pd": pd, "np": np, "__builtins__": {}}, {})
+
+
+# ============================================================
+# TABLE EXTRACTION (markdown → DataFrame)
+# ============================================================
+def _extract_tables(context: str) -> list[pd.DataFrame]:
+    """Parse markdown tables out of retrieved chunks, robustly."""
+    tables = []
+    for block in context.split("\n\n---\n\n"):
+        # Strip the "[source, page N]" citation that _build_context prepends —
+        # it can share a line with the table's first row and corrupt the header.
+        block = re.sub(
+            r"^\s*\[[^\]]*page[^\]]*\]\s*", "", block, count=1, flags=re.IGNORECASE
+        )
+        lines = [l for l in block.split("\n") if "|" in l]
+        if len(lines) < 2:
+            continue
+        # A markdown table needs a separator row (---|---)
+        sep_idx = next(
+            (i for i, l in enumerate(lines) if re.match(r"^\s*\|?[\s:|-]+\|?\s*$", l)
+             and "-" in l),
+            None,
+        )
+        if sep_idx is None:
+            continue
+        header = lines[:sep_idx]
+        body = lines[sep_idx + 1:]
+        try:
+            text = "\n".join(header + body)
+            df = pd.read_csv(io.StringIO(text), sep="|", skipinitialspace=True)
+            df = df.loc[:, [c for c in df.columns if not str(c).startswith("Unnamed")]]
+            df.columns = [str(c).strip() for c in df.columns]
+            df = df.dropna(how="all")
+            # Drop TOTAL rows — they double-count when summing
+            # Drop TOTAL/SUBTOTAL rows wherever they appear — not just column 0
+            total_mask = df.apply(
+                lambda r: r.astype(str).str.upper().str.strip().str.match(
+                    r"^(GRAND\s+)?TOTALS?(:|\s|$)", na=False
+                ).any(),
+                axis=1,
+            )
+            df = df[~total_mask]
+            if not df.empty:
+                tables.append(df.reset_index(drop=True))
+        except Exception:
+            continue
+    return tables
+
+
+def _coerce_numeric(series: pd.Series) -> pd.Series:
+    """'1,234' / '$45' / '12%' / '٣٤' → numeric; junk → NaN."""
+    s = series.astype(str).str.strip()
+    s = (s.str.replace(",", "", regex=False)
+           .str.replace("$", "", regex=False)
+           .str.replace("€", "", regex=False)
+           .str.replace("£", "", regex=False)
+           .str.replace("٬", "", regex=False))  # Arabic thousands separator
+    pct = s.str.endswith("%")
+    s = s.str.rstrip("%").str.strip()
+    s = s.str.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    num = pd.to_numeric(s, errors="coerce")
+    num = num.where(~pct | (num.abs() <= 1), num / 100.0)
+    return num
+
+
+# ============================================================
+# CHART BUILDER (bar / pie / line / area)
+# ============================================================
+MAX_PIE_SLICES = 10
+MAX_BARS = 15
+MAX_CHART_POINTS = 50
+
+
+def _chart_type_from_question(question: str) -> str:
+    q = question.lower()
+    if any(k in q for k in ("pie", "donut", "doughnut", "share", "proportion", "percentage of")):
+        return "pie"
+    if any(k in q for k in ("line", "trend", "over time", "over the years", "monthly")):
+        return "line"
+    if "area" in q:
+        return "area"
+    if any(k in q for k in ("scatter", "correlation", "each", "relationship between")):
+        return "scatter"
+    return "bar"  # default & safest
+
+
+def _clean_label(value) -> str:
+    s = str(value).strip()
+    return s if s and s.lower() != "nan" else "?"
+
+
+def _build_chart_data(result, chart_type: str, title: str):
+    """
+    Turn a pandas result into a validated chart_data dict (or None).
+
+    Handles: DataFrame (2+ cols), Series, scalars (no chart).
+    Pie  → top-N slices + "Other" bucket.
+    Bar  → sorted desc, capped at MAX_BARS.
+    """
+    try:
+        if isinstance(result, pd.Series):
+            result = result.reset_index()
+
+        if not isinstance(result, pd.DataFrame) or result.empty or len(result.columns) < 2:
+            return None
+
+        result = result.dropna(how="any").copy()
+        if result.empty:
+            return None
+
+        labels = result.iloc[:, 0].map(_clean_label).tolist()
+
+        # --- Multi-series case: 1 label col + 2+ numeric cols ---
+        numeric_cols = [
+            c for c in result.columns[1:]
+            if _coerce_numeric(result[c]).notna().sum() > 0
+        ]
+        if len(numeric_cols) >= 2 and chart_type in ("bar", "line", "area"):
+            series = []
+            for c in numeric_cols[:5]:  # cap series count
+                vals = _coerce_numeric(result[c])
+                series.append({
+                    "name": str(c),
+                    "values": [float(v) if pd.notna(v) else None for v in vals],
+                })
+            return {
+                "type": chart_type,
+                "title": title,
+                "labels": labels[:MAX_CHART_POINTS],
+                "series": series,
+            }
+
+        # --- Single-series case ---
+        values = _coerce_numeric(result.iloc[:, 1])
+        df = pd.DataFrame({"label": labels, "value": values}).dropna(subset=["value"])
+        if df.empty:
+            return None
+
+        # Aggregate duplicate labels (defensive)
+        df = df.groupby("label", as_index=False)["value"].sum()
+
+        if chart_type == "pie":
+            df = df.reindex(df["value"].abs().sort_values(ascending=False).index)
+            if len(df) > MAX_PIE_SLICES:
+                top = df.head(MAX_PIE_SLICES - 1)
+                other = pd.DataFrame([{
+                    "label": "Other",
+                    "value": df["value"].iloc[MAX_PIE_SLICES - 1:].sum(),
+                }])
+                df = pd.concat([top, other], ignore_index=True)
+        else:
+            df = df.sort_values("value", ascending=False).head(MAX_BARS)
+
+        # Reject pathological charts
+        if not np.isfinite(df["value"]).all():
+            return None
+
+        return {
+            "type": chart_type,
+            "title": title,
+            "labels": df["label"].tolist(),
+            "values": [float(v) for v in df["value"]],
+        }
+    except Exception:
+        return None
+
+
+# ============================================================
+# GRAPH NODES
+# ============================================================
+def expand_query_node(state: RAGState):
+    last_user = next(
+        (m.content for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
+        "",
+    )
+    if not state.get("use_expansion", True) or len(state["messages"]) < 2:
+        return {"search_query": last_user}
+
+    llm = _get_llm(state.get("temperature", 0.1), state.get("llm_key", DEFAULT_LLM))
+    qe_prompt = ChatPromptTemplate.from_messages([
+        ("system",
+         "You rewrite user questions into standalone search queries. "
+         "Use chat history to resolve pronouns. "
+         "CRITICAL: Do NOT add table numbers, page numbers, or document references. "
+         "Return ONLY the rewritten query, no explanation."),
+        MessagesPlaceholder("chat_history"),
+        ("human", "{question}"),
+    ])
+    qe_chain = qe_prompt | llm | StrOutputParser()
+
+    try:
+        r = qe_chain.invoke({
+            "question": last_user,
+            "chat_history": state["messages"][:-1],
+        }).strip()
+        half = len(r) // 2
+        if r[:half].strip() == r[half:].strip():
+            r = r[:half].strip()
+        search_query = r.split("\n")[0].strip() or last_user
+    except Exception:
+        search_query = last_user
+
+    return {"search_query": search_query}
+
+
+def classify_intent_node(state: RAGState):
+    last_user = next(
+        (m.content for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
+        "",
+    )
+    llm = _get_llm(0.0, state.get("llm_key", DEFAULT_LLM))
+
+    prompt = ChatPromptTemplate.from_messages([
+        ("system",
+         "Classify the user's question into one of three categories.\n"
+         "Return ONLY one word: simple, table, or stats.\n\n"
+         "- simple: a normal question answerable by reading text\n"
+         "- table:  a request to see a table's raw content\n"
+         "- stats:  a question that requires computation on numbers "
+         "(count, sum, mean, max, min, filter, group, compare, or a request for a chart, plot, graph, or visualization)"),
+        ("human", "{question}"),
+    ])
+    chain = prompt | llm | StrOutputParser()
+
+    try:
+        intent = chain.invoke({"question": last_user}).strip().lower()
+    except Exception:
+        intent = "simple"
+
+    if intent not in ("simple", "table", "stats"):
+        intent = "simple"
+
+    return {"intent": intent}
+
+def reset_turn_node(state: RAGState):
+    """Clear per-turn scratch fields so nothing leaks from the previous turn."""
+    return {
+        "context": "",
+        "search_query": "",
+        "intent": "",
+        "computed_result": None,
+        "chart_data": None,
+        "debug": {},
+    }
+
+def retrieve_node(state: RAGState):
+    query = state.get("search_query") or next(
+        (m.content for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
+        "",
+    )
+    top_k = state.get("top_k", TOP_K)
+    results = hybrid_rerank_search(query, top_n=top_k)
+
+    context = _build_context(results) if results else "No relevant information found."
+
+    debug = {
+        "search_query": query,
+        "embedding_model_key": _state.get("embedding_model_key"),
+        "llm_key": state.get("llm_key", DEFAULT_LLM),
+        "hits": [
+            {
+                "rank": i + 1,
+                "source_name": d.metadata.get("source_name", "?"),
+                "page": d.metadata.get("page", "?"),
+                "source_url": d.metadata.get("source_url") or d.metadata.get("source"),
+                "content_type": d.metadata.get("content_type", "text"),
+                "score": round(float(s), 4),
+                "content": d.page_content,
+            }
+            for i, (d, s) in enumerate(results)
+        ],
+        "chart_data": state.get("chart_data"),
+    }
+    return {"context": context, "debug": debug}
+
+
+def compute_stats_node(state: RAGState):
+    context = state.get("context", "")
+    last_user = next(
+        (m.content for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
+        "",
+    )
+    title = last_user[:80] + ("..." if len(last_user) > 80 else "")
+
+    # 1. Extract tables
+    tables = _extract_tables(context)
+    if not tables:
+        return {"computed_result": "No tables found in the retrieved context.",
+                "chart_data": None}
+
+    combined = pd.concat(tables, ignore_index=True, sort=False)
+
+    # 2. Chart type from the question
+    chart_type = _chart_type_from_question(last_user)
+
+    # 3. Hard override for QTY distribution
+    qty_col = next(
+        (c for c in combined.columns
+         if any(k in str(c).lower() for k in ("qty", "quantity"))),
+        None,
+    )
+    q_lower = last_user.lower()
+    is_distribution = any(kw in q_lower for kw in [
+        "distribution", "pie", "chart", "bar", "breakdown", "how many", "count"
+    ])
+
+    result = None
+    used_expression = None
+
+    if qty_col and is_distribution:
+        try:
+            qty = _coerce_numeric(combined[qty_col]).dropna()
+            if (qty % 1 == 0).all():          # 2, "2", "2.0" → same slice
+                qty = qty.astype(int)
+            result = qty.value_counts().sort_index().reset_index()
+            result.columns = [qty_col, "count"]
+            used_expression = f"df['{qty_col}'].value_counts().reset_index()"
+        except Exception:
+            result = None
+
+    # 4. LLM planner fallback / general path
+    if result is None:
+        llm = _get_llm(0.0, state.get("llm_key", DEFAULT_LLM))
+        planner_prompt = ChatPromptTemplate.from_messages([
+            ("system",
+            "You are a pandas expert. Given a user question and a DataFrame `df`, "
+            "write a SHORT pandas expression. Return ONLY the expression.\n\n"
+            "STRICT RULES:\n"
+            "- Do NOT plot anything. Do NOT use .plot(), matplotlib, or seaborn.\n"
+            "- The expression must return DATA (a number, string, Series, or DataFrame).\n"
+            "- Prefer groupby + .sum()/.mean()/.size() + .reset_index() so the result "
+            "has a label column and a numeric value column.\n"
+            "- The chart is rendered separately by the app.\n\n"
+            "Patterns:\n"
+            "- Sum by group:    df.groupby('X')['Y'].sum().reset_index()\n"
+            "- Count by group:  df.groupby('X').size().reset_index(name='count')\n"
+            "- Distribution:    df['X'].value_counts().reset_index()\n"
+            "- Average:         df.groupby('X')['Y'].mean().reset_index()\n"
+            "- Single sum:      df['X'].sum()\n"
+            "- Single count:    df.shape[0]\n"
+            "- Max row:         df.loc[[df['X'].idxmax()]]\n\n"
+            "Columns: {columns}\nSample:\n{sample}"),
+            ("human", "{question}"),
+        ])
+        planner = planner_prompt | llm | StrOutputParser()
+
+        try:
+            expression = planner.invoke({
+                "columns": list(combined.columns),
+                "sample": combined.head(5).to_string(),
+                "question": last_user,
+            }).strip()
+        except Exception as e:
+            return {"computed_result": f"Planning failed: {e}",
+                    "chart_data": None}
+
+        try:
+            result = _safe_eval(expression, combined)
+            used_expression = expression.strip().strip("`")
+        except Exception as e:
+            return {"computed_result": f"Computation failed: {e}",
+                    "chart_data": None}
+
+    # 5. Format output
+    chart_data = _build_chart_data(result, chart_type, title)
+
+    if isinstance(result, pd.Series):
+        result = result.reset_index()
+
+    if isinstance(result, pd.DataFrame):
+        out = result.copy()
+        # Truncate huge tables in the text answer
+        if len(out) > 50:
+            out = out.head(50)
+        result_str = out.to_markdown(index=False)
+    else:
+        result_str = str(result)
+
+    if used_expression and len(result_str) < 400:
+        result_str += f"\n\n_Expression: `{used_expression}`_"
+
+    return {"computed_result": result_str, "chart_data": chart_data}
+
+
+def generate_answer_node(state: RAGState):
+    last_user = next(
+        (m.content for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
+        "",
+    )
+
+    context = state.get("context", "")
+    computed = state.get("computed_result")
+    if computed:
+        context = f"Computed result:\n{computed}\n\nSource tables:\n{context}"
+
+    llm = _get_llm(
+        state.get("temperature", 0.1),
+        state.get("llm_key", DEFAULT_LLM),
+    )
+
+    ans_prompt = ChatPromptTemplate.from_messages([
+        ("system",
+        "You are a historian and data analyst assistant. "
+        "Answer using ONLY the context below.\n\n"
+        "CITATION RULES:\n"
+        "- Each context block begins with a citation in square brackets, "
+        "containing the filename, page, and URL.\n"
+        "- At the end of each factual sentence, add: [source: <url>]\n"
+        "- Use the URL exactly as given in the context. Do not invent or modify URLs.\n"
+        "- If no URL is present, cite [source: <filename>, page <page>].\n"
+        "- make the URL formt clickable add spaces at the end of the URL"
+        "- If the context lacks the answer, reply: "
+        "'I don't have that information in the provided documents.'\n\n"
+        "'always reply with something from retreived documents'\n\n"
+        "Do NOT wrap your answer in code blocks.\n\n"
+        "Context:\n{context}"),
+        MessagesPlaceholder("chat_history"),
+        ("human", "{question}"),
+    ])
+    ans_chain = ans_prompt | llm | StrOutputParser()
+
+    answer = ans_chain.invoke({
+        "context": context,
+        "question": last_user,
+        "chat_history": state["messages"][:-1],
+    })
+
+    debug = {
+        **state.get("debug", {}),
+        "intent": state.get("intent"),
+        "computed_result": state.get("computed_result"),
+        "chart_data": state.get("chart_data"),
+    }
+    # Attach chart_data + debug to the message itself, so it survives
+    # when the message is reloaded from LangGraph checkpoints.
+    message = AIMessage(
+        content=answer,
+        additional_kwargs={
+            "chart_data": state.get("chart_data"),
+            "intent": state.get("intent"),
+            "computed_result": state.get("computed_result"),
+            "debug": debug,
+        },
+    )
+
+    return {
+        "messages": [message],
+        "computed_result": state.get("computed_result"),
+        "chart_data": state.get("chart_data"),
+        "debug": debug,
+    }
+
+
+# ============================================================
+# BUILD GRAPH
+# ============================================================
+def build_rag_graph():
+    workflow = StateGraph(RAGState)
+
+    workflow.add_node("reset_turn", reset_turn_node)      # <-- new
+    workflow.add_node("expand_query", expand_query_node)
+    workflow.add_node("classify_intent", classify_intent_node)
+    workflow.add_node("retrieve", retrieve_node)
+    workflow.add_node("compute_stats", compute_stats_node)
+    workflow.add_node("generate_answer", generate_answer_node)
+
+    workflow.add_edge(START, "reset_turn")                # <-- was START -> expand_query
+    workflow.add_edge("reset_turn", "expand_query")       # <-- new
+    workflow.add_edge("expand_query", "classify_intent")
+    workflow.add_edge("classify_intent", "retrieve")
+
+    workflow.add_conditional_edges(
+        "retrieve",
+        lambda state: state["intent"],
+        {
+            "simple": "generate_answer",
+            "table":  "generate_answer",
+            "stats":  "compute_stats",
+        },
+    )
+
+    workflow.add_edge("compute_stats", "generate_answer")
+    workflow.add_edge("generate_answer", END)
+
+    conn = sqlite3.connect("rag_memory.db", check_same_thread=False)
+    checkpointer = SqliteSaver(conn)
+    return workflow.compile(checkpointer=checkpointer)
+
+
+rag_app = build_rag_graph()

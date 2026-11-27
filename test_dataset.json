@@ -1,0 +1,30 @@
+[
+  {
+    "id": 1,
+    "category": "Financial Aid",
+    "question": "what is the finacial aid procedure?",
+    "expected_answer": "Request the required official documents – Between August 24 and September 18 2026, submit the Statement of non-ownership for real-estate properties and the Statement of non-ownership for cars through the online form and pay the fees at the Student Accounting Office. Obtain your General Security travel records – Request the General Security travel records for the last 5 years from the Directorate General of General Security. Print, complete and sign the Financial Aid Application – Fill out the application together with your parent(s) or tutor(s) and gather all supporting papers listed on the application (including the General Security travel records and the non-ownership statements). Collect the final non-ownership documents – After you receive an e-mail confirming that your request is ready, go to the Financial Aid Office (FAO) and collect the official non-ownership papers; then immediately book an appointment with your designated social worker. Attend the interview/appointment – Bring the duly completed application and all required documents to the scheduled meeting with the social worker. The social worker will review your case and may provide additional guidance or administrative assistance. Receive the file-status e-mail – After the interview, the FAO will send you an e-mail indicating whether your file is Submitted (complete) or Incomplete. Financial Aid Review Committee (FARC) evaluation – The committee examines your socio-economic situation, the supporting documents, and the availability of aid funds. A decision is then emailed to you. Discount implementation – If approved, the tuition-fee discount is applied starting the following semester (subject to conditions).",
+    "should_have_answer": true
+  },
+  {
+    "id": 2,
+    "category": "Financial Aid",
+    "question": "How many payments can students make per semester after the initial registration payment?",
+    "expected_answer": "The remaining balance is divided into 3 payments per semester.",
+    "should_have_answer": true
+  },
+  {
+    "id": 3,
+    "category": "Student Affairs",
+    "question": "How should students submit a petition to the Student Affairs Office?",
+    "expected_answer": "Students must send an email from their official USEK email address to sao@usek.edu.lb, including their full name, Student ID, and a detailed explanation.",
+    "should_have_answer": true
+  },
+  {
+    "id": 4,
+    "category": "Sports",
+    "question": "What is the sports scholarship percentage range starting Fall 2025-2026?",
+    "expected_answer": "Between 10% and 40%.",
+    "should_have_answer": true
+  }
+]

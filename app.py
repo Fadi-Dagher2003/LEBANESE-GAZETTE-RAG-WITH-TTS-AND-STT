@@ -1,0 +1,750 @@
+import os
+import re
+import time
+from typing import Any, Optional
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+import base64
+from langchain_core.messages import HumanMessage
+
+from ingest import ingest_pdf, ingest_multiple
+from rag_pipeline import rag_app, set_active_collection
+from chat_manager import (
+    load_chats, create_chat, rename_chat, delete_chat, get_chat_meta,
+)
+from config import (
+    EMBEDDING_MODELS, DEFAULT_EMBEDDING,
+    LLM_PROVIDERS, DEFAULT_LLM,
+)
+
+# Near top of app.py, before rendering anything
+from rag_pipeline import _state, set_active_collection
+from config import COLLECTION_NAME, DEFAULT_EMBEDDING
+
+active = st.session_state.get("collection") or COLLECTION_NAME
+model_key = st.session_state.get("embedding_model_key") or DEFAULT_EMBEDDING
+
+if _state.get("collection") != active:
+    set_active_collection(active, model_key)
+
+# ============================================================
+# CONSTANTS
+# ============================================================
+ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+SUPPORTED_CHART_TYPES = {
+    "bar", "barh", "horizontal_bar", "column",
+    "line", "area", "pie", "donut", "scatter", "table",
+}
+
+
+# ============================================================
+# TEXT RENDERING (RTL-aware)
+# ============================================================
+def display_text(text: Any) -> None:
+    """Render text with RTL direction if it contains Arabic characters."""
+    if not isinstance(text, str):
+        text = str(text)
+    # Strip any accidental HTML from the LLM before rendering markdown
+    if ARABIC_RE.search(text):
+        st.markdown(
+            f'<div dir="rtl" style="text-align: right;">{text}</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(text)
+
+
+# ============================================================
+# ROBUST CHART RENDERING
+# ============================================================
+def _to_number(val: Any) -> Optional[float]:
+    """Coerce a value to float. Handles '1,234', '45%', '$12.3M', 'N/A'."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        try:
+            return float(val)
+        except (ValueError, OverflowError):
+            return None
+    s = str(val).strip()
+    if not s or s.lower() in {"n/a", "na", "none", "null", "-", "--", "?"}:
+        return None
+    # Remove common formatting noise
+    s = s.replace(",", "").replace("$", "").replace("€", "").replace("£", "")
+    is_percent = s.endswith("%")
+    if is_percent:
+        s = s[:-1]
+    try:
+        v = float(s)
+        return v / 100.0 if is_percent and abs(v) > 1 else v
+    except ValueError:
+        # Try extracting the first number inside the string: "12.3M users"
+        m = re.search(r"-?\d+(\.\d+)?", s)
+        if m:
+            try:
+                return float(m.group(0))
+            except ValueError:
+                pass
+    return None
+
+
+def _sanitize_series(labels: list, values: list):
+    """Drop rows whose value can't be coerced to a number."""
+    clean_labels, clean_values = [], []
+    for lab, val in zip(labels, values):
+        num = _to_number(val)
+        if num is None:
+            continue
+        clean_labels.append(str(lab))
+        clean_values.append(num)
+    return clean_labels, clean_values
+
+
+def render_chart(chart_data: Any, key: str = None) -> None:
+    """
+    Render a chart from a structured chart_data dict.
+
+    Expected schema (all fields optional / forgiving):
+        {
+          "type": "bar|barh|line|area|pie|donut|scatter|table",
+          "title": str,
+          "labels": [...] or "x": [...],
+          "values": [...] or "y": [...],
+          "series": [ {"name": str, "values": [...]}, ... ],   # multi-series
+          "dataframe": {"columns": [...], "rows": [[...], ...]} # for type="table"
+        }
+    """
+    if not chart_data or not isinstance(chart_data, dict):
+        return
+
+    chart_type = str(chart_data.get("type", "bar")).lower().strip()
+    if chart_type == "horizontal_bar":
+        chart_type = "barh"
+    if chart_type == "column":
+        chart_type = "bar"
+    if chart_type not in SUPPORTED_CHART_TYPES:
+        chart_type = "bar"
+
+    title = str(chart_data.get("title") or "")
+
+    try:
+        # ---------- TABLE ----------
+        if chart_type == "table":
+            df_raw = chart_data.get("dataframe")
+            if isinstance(df_raw, dict) and df_raw.get("rows"):
+                df = pd.DataFrame(df_raw["rows"], columns=df_raw.get("columns"))
+            elif chart_data.get("labels") and chart_data.get("values"):
+                df = pd.DataFrame({
+                    "label": chart_data["labels"],
+                    "value": chart_data["values"],
+                })
+            else:
+                return
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            return
+
+        # ---------- MULTI-SERIES ----------
+        series = chart_data.get("series")
+        if series and isinstance(series, list):
+            labels = chart_data.get("labels") or chart_data.get("x") or []
+            labels = [str(x) for x in labels]
+            if not labels:
+                max_len = max((len(s.get("values", [])) for s in series), default=0)
+                labels = [str(i + 1) for i in range(max_len)]
+            df = pd.DataFrame({"label": labels})
+            for s in series:
+                name = str(s.get("name", "Series"))
+                vals = s.get("values", [])
+                _, nums = _sanitize_series(
+                    (vals + [None] * len(labels))[: len(labels)],
+                    (vals + [None] * len(labels))[: len(labels)],
+                ) if False else _sanitize_series(
+                    [f"r{i}" for i in range(min(len(vals), len(labels)))],
+                    vals[: len(labels)],
+                )
+                df[name] = pd.Series(nums, index=range(len(nums)))
+            df_melt = df.melt(id_vars="label", var_name="series", value_name="value")
+            if chart_type == "line":
+                fig = px.line(df_melt, x="label", y="value", color="series",
+                              title=title, markers=True)
+            elif chart_type == "pie" or chart_type == "donut":
+                fig = px.pie(df_melt.dropna(), names="label", values="value", title=title)
+                if chart_type == "donut":
+                    fig.update_traces(hole=0.45)
+            else:
+                fig = px.bar(df_melt, x="label", y="value", color="series",
+                             title=title, barmode="group")
+                
+            _show_fig(fig, key=key)
+            return
+
+        # ---------- SINGLE SERIES ----------
+        labels = chart_data.get("labels") or chart_data.get("x") or []
+        values = chart_data.get("values") or chart_data.get("y") or []
+
+        if isinstance(values, (int, float)) and isinstance(labels, str):
+            # Degenerate case: single scalar
+            st.metric(labels, values)
+            return
+
+        n = min(len(labels), len(values))
+        if n == 0:
+            st.caption("⚠️ Chart data was empty.")
+            return
+        labels, values = labels[:n], values[:n]
+
+        clean_labels, clean_values = _sanitize_series(labels, values)
+        if not clean_labels:
+            st.caption("⚠️ Chart values were not numeric enough to plot.")
+            return
+
+        df = pd.DataFrame({"label": clean_labels, "value": clean_values})
+
+        if chart_type == "pie":
+            fig = px.pie(df, names="label", values="value", title=title)
+        elif chart_type == "donut":
+            fig = px.pie(df, names="label", values="value", title=title)
+            fig.update_traces(hole=0.45)
+        elif chart_type == "line":
+            fig = px.line(df, x="label", y="value", title=title, markers=True)
+        elif chart_type == "area":
+            fig = px.area(df, x="label", y="value", title=title)
+        elif chart_type == "scatter":
+            fig = px.scatter(df, x="label", y="value", title=title)
+        elif chart_type == "barh":
+            fig = px.bar(df, x="value", y="label", title=title,
+                         orientation="h", labels={"value": "Value", "label": ""})
+        else:  # bar
+            fig = px.bar(df, x="label", y="value", title=title)
+
+        _show_fig(fig, key=key)
+
+    except Exception as e:
+        st.warning(f"⚠️ Could not render chart ({e}). Raw data shown below.")
+        with st.expander("Raw chart data"):
+            st.json(chart_data)
+
+
+def _show_fig(fig: go.Figure, key: str = None) -> None:
+    fig.update_layout(
+        margin=dict(l=20, r=20, t=50, b=20),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font_size=13,
+    )
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={"displayModeBar": False},
+        key=key,
+    )
+
+# ============================================================
+# CUSTOM UI
+# ============================================================
+def inject_css() -> None:
+    st.markdown(
+        """
+        <style>
+        /* ---------- App background ---------- */
+        .stApp {
+            background: radial-gradient(1200px 600px at 85% -10%, rgba(88,101,242,0.10), transparent 60%),
+                        radial-gradient(900px 500px at -10% 10%, rgba(255,75,75,0.06), transparent 60%);
+        }
+
+        /* ---------- Header ---------- */
+        .app-header {
+            padding: 1.1rem 1.4rem 1rem 1.4rem;
+            border-radius: 16px;
+            
+            color: Black;
+            margin-bottom: 1.1rem;
+            
+        }
+        .app-header h1 { font-size: 1.5rem; margin: 0; font-weight: 700; letter-spacing: -0.02em; }
+        .app-header p  { margin: 0.2rem 0 0 0; opacity: 0.88; font-size: 0.92rem; }
+
+        /* ---------- Chat bubbles ---------- */
+        [data-testid="stChatMessage"] {
+            border-radius: 16px !important;
+            padding: 0.35rem 0.6rem !important;
+        }
+        [data-testid="stChatMessage"][data-testid*="user"],
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+            background: rgba(88,101,242,0.06);
+        }
+
+        /* ---------- Sidebar ---------- */
+        [data-testid="stSidebar"] {
+            background: linear-gradient(180deg, rgba(88,101,242,0.06), rgba(0,0,0,0) 40%);
+        }
+        [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 {
+            letter-spacing: -0.01em;
+        }
+
+        /* ---------- New chat button ---------- */
+        div[data-testid="stButton"] > button[kind="primary"],
+        button[kind="primary"] {
+            background: linear-gradient(120deg, #5865F2, #7b6cf0);
+            border: none;
+            border-radius: 10px;
+            font-weight: 600;
+        }
+        div[data-testid="stButton"] > button:hover { transform: translateY(-1px); }
+
+        /* ---------- Empty-state hero ---------- */
+        .hero {
+            text-align: center;
+            padding: 2.4rem 1rem 1.6rem 1rem;
+            color: #666;
+        }
+        .hero .big { font-size: 3rem; margin-bottom: 0.4rem; }
+        .hero .title { font-size: 1.35rem; font-weight: 700; color: #333; margin-bottom: 0.3rem; }
+        .hero .sub { font-size: 0.95rem; }
+        .hint-card {
+            display: inline-block;
+            background: rgba(88,101,242,0.07);
+            border: 1px solid rgba(88,101,242,0.18);
+            border-radius: 10px;
+            padding: 0.45rem 0.9rem;
+            margin: 0.25rem;
+            font-size: 0.85rem;
+            color: #444;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_header() -> None:
+    # Convert local image to base64 for direct HTML embedding
+    with open("Header_logo.jpg", "rb") as f:
+        img_base64 = base64.b64encode(f.read()).decode()
+
+    st.markdown(
+        f"""
+        <div class="app-header" style="margin-bottom: 0; text-align: center;">
+          <img src="data:image/jpeg;base64,{img_base64}" style="width: 50%; border-radius: 12px; margin-bottom: 10px;">
+          <h1>Lebanese Gazzete Assistant</h1>
+          <p>Chat with your documents in English & Arabic — powered by Groq.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_empty_state() -> None:
+    st.markdown(
+        """
+        <div class="hero">
+          <div class="big">📄💬</div>
+          <div class="title">Start the conversation</div>
+          <div class="sub">Upload documents in the sidebar, then ask anything about them.</div>
+          <div style="margin-top:0.9rem;">
+            <span class="hint-card">📊 “Give me a pie chart of sales by region”</span>
+            <span class="hint-card">🔢 “What was the total revenue in 2024?”</span>
+            <span class="hint-card">🌍 Arabic & English supported</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_debug_panel(debug: dict) -> None:
+    with st.expander("🔍 Retrieval debug"):
+        st.write(f"**Search query:** `{debug.get('search_query', '')}`")
+        st.write(f"**Intent:** `{debug.get('intent', '?')}`")
+        st.write(f"**Embedding:** `{debug.get('embedding_model_key', '?')}`")
+        st.write(f"**LLM:** `{debug.get('llm_key', '?')}`")
+        if debug.get("computed_result"):
+            st.write(f"**Computed:** `{debug['computed_result']}`")
+
+        hits = debug.get("hits") or []
+        if not hits:
+            return
+
+        st.markdown(f"**Retrieved chunks ({len(hits)}):**")
+        for hit in hits:
+            # Backwards-compat: old checkpoints stored tuples
+            if not isinstance(hit, dict):
+                st.write(f"- {hit}")
+                continue
+
+            label = (
+                f"#{hit['rank']} · {hit['source_name']} · p.{hit['page']} · "
+                f"score={hit['score']:.3f} · {hit.get('content_type', 'text')}"
+            )
+            with st.expander(label):
+                url = hit.get("source_url")
+                if url and str(url).startswith("http"):
+                    st.markdown(f"🔗 [{url}]({url})")
+                content = hit.get("content", "")
+                # Reuse RTL detection for Arabic chunks
+                if ARABIC_RE.search(content):
+                    st.markdown(
+                        f'<div dir="rtl" style="text-align:right;white-space:pre-wrap;">'
+                        f'{content}</div>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.code(content, language=None)
+                st.caption(f"{len(content)} chars")
+
+# ============================================================
+# PAGE CONFIG
+# ============================================================
+st.set_page_config(page_title="ChatBot Assistant", page_icon="📜", layout="wide")
+inject_css()
+render_header()
+
+
+# ---------- Session State ----------
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+if "embedding_model_key" not in st.session_state:
+    st.session_state.embedding_model_key = DEFAULT_EMBEDDING
+if "llm_key" not in st.session_state:
+    st.session_state.llm_key = DEFAULT_LLM
+if "collection" not in st.session_state:
+    st.session_state.collection = None
+
+if "thread_id" not in st.session_state:
+    chats = load_chats()
+    if chats:
+        st.session_state.thread_id = max(chats, key=lambda k: chats[k]["created"])
+        meta = chats.get(st.session_state.thread_id, {})
+        saved_coll = meta.get("collection_name")
+        saved_model = meta.get("embedding_model_key") or DEFAULT_EMBEDDING
+        saved_llm = meta.get("llm_key") or DEFAULT_LLM
+        if saved_coll:
+            try:
+                set_active_collection(saved_coll, saved_model)
+                st.session_state.collection = saved_coll
+                st.session_state.embedding_model_key = saved_model
+                st.session_state.llm_key = saved_llm
+            except Exception as e:
+                st.warning(f"Could not load collection for latest chat: {e}")
+    else:
+        st.session_state.thread_id = create_chat("New Chat")
+
+
+# ---------- Sidebar ----------
+with st.sidebar:
+    st.header("💬 Chats")
+
+    if st.button("➕ New Chat", use_container_width=True, type="primary"):
+        new_id = create_chat(
+            "New Chat",
+            embedding_model_key=st.session_state.embedding_model_key,
+            collection_name=st.session_state.collection,
+        )
+        st.session_state.thread_id = new_id
+        st.session_state.messages = []
+        st.rerun()
+
+    st.divider()
+
+    chats = load_chats()
+    sorted_chats = sorted(chats.items(), key=lambda x: x[1]["created"], reverse=True)
+
+    for tid, meta in sorted_chats:
+        is_active = tid == st.session_state.thread_id
+        label = f"{'🟢 ' if is_active else ''}{meta['title'][:25]}"
+
+        col1, col2 = st.columns([5, 1])
+        with col1:
+            if st.button(label, key=f"chat_{tid}", use_container_width=True):
+                st.session_state.thread_id = tid
+                st.session_state.messages = []
+
+                chat_meta = chats.get(tid, {})
+                saved_model = chat_meta.get("embedding_model_key") or DEFAULT_EMBEDDING
+                saved_coll = chat_meta.get("collection_name")
+                saved_llm = chat_meta.get("llm_key") or DEFAULT_LLM
+
+                if saved_coll:
+                    try:
+                        set_active_collection(saved_coll, saved_model)
+                        st.session_state.embedding_model_key = saved_model
+                        st.session_state.collection = saved_coll
+                        st.session_state.llm_key = saved_llm
+                    except Exception as e:
+                        st.error(f"Could not load collection '{saved_coll}': {e}")
+
+                st.rerun()
+
+        with col2:
+            if st.button("🗑", key=f"del_{tid}"):
+                delete_chat(tid)
+                if st.session_state.thread_id == tid:
+                    remaining = load_chats()
+                    if remaining:
+                        new_tid = max(remaining, key=lambda k: remaining[k]["created"])
+                        st.session_state.thread_id = new_tid
+                        meta = remaining[new_tid]
+                        saved_coll = meta.get("collection_name")
+                        saved_model = meta.get("embedding_model_key") or DEFAULT_EMBEDDING
+                        if saved_coll:
+                            try:
+                                set_active_collection(saved_coll, saved_model)
+                                st.session_state.collection = saved_coll
+                                st.session_state.embedding_model_key = saved_model
+                            except Exception:
+                                pass
+                    else:
+                        st.session_state.thread_id = create_chat("New Chat")
+                    st.session_state.messages = []
+                st.rerun()
+
+    st.divider()
+
+    # ----- LLM Model -----
+    st.header("🤖 LLM Model")
+
+    llm_keys = list(LLM_PROVIDERS.keys())
+    default_llm_idx = (
+        llm_keys.index(st.session_state.llm_key)
+        if st.session_state.llm_key in llm_keys
+        else llm_keys.index(DEFAULT_LLM)
+    )
+
+    selected_llm = st.selectbox(
+        "Choose LLM",
+        options=llm_keys,
+        index=default_llm_idx,
+        format_func=lambda k: LLM_PROVIDERS[k]["label"],
+        help="GPT-OSS 120B: better reasoning. GPT-OSS 20B: faster.",
+    )
+
+    if st.session_state.llm_key != selected_llm:
+        st.session_state.llm_key = selected_llm
+
+    st.caption(f"Model: `{LLM_PROVIDERS[selected_llm]['model']}`")
+
+    st.divider()
+
+    # ----- Embedding Model -----
+    st.header("🧠 Embedding Model")
+    model_keys = list(EMBEDDING_MODELS.keys())
+    default_index = (
+        model_keys.index(st.session_state.embedding_model_key)
+        if st.session_state.embedding_model_key in model_keys
+        else model_keys.index(DEFAULT_EMBEDDING)
+    )
+    selected_model_key = st.selectbox(
+        "Choose embedding model",
+        options=model_keys,
+        index=default_index,
+        help="Switching requires re-ingesting documents.",
+    )
+    st.caption(f"Model: `{EMBEDDING_MODELS[selected_model_key]}`")
+    if "m3" in selected_model_key or "multilingual" in selected_model_key:
+        st.caption("✅ Multilingual model — good for Arabic and English.")
+    else:
+        st.caption("⚠️ English only. For Arabic, choose `bge-m3` before ingesting.")
+
+    if selected_model_key != st.session_state.embedding_model_key:
+        st.session_state.embedding_model_key = selected_model_key
+
+    st.divider()
+
+    # ----- LLM Settings -----
+    with st.expander("⚙️ Settings"):
+        use_expansion = st.checkbox("Query expansion", value=False)
+        top_k = st.slider("Top-K chunks", 1, 10, 3)
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.1, 0.05)
+        show_debug = st.checkbox("Show retrieval debug", value=True)
+
+    st.divider()
+
+    # ----- Document Upload -----
+    st.header("📄 Documents")
+    st.caption(f"Current: `{st.session_state.get('collection', 'none')}`")
+
+    chunk_size = st.slider("Chunk size", 500, 2500, 1400, 100)
+    chunk_overlap = st.slider("Chunk overlap", 0, 500, 200, 25)
+
+    uploaded_files = st.file_uploader(
+        "Upload documents",
+        type=["pdf", "docx", "xlsx", "pptx" , "md"],
+        accept_multiple_files=True,
+    )
+
+    if uploaded_files:
+        has_arabic = False
+        for f in uploaded_files:
+            head = f.read(2048)
+            f.seek(0)
+            try:
+                text_head = head.decode("utf-8", errors="ignore")
+                if ARABIC_RE.search(text_head):
+                    has_arabic = True
+                    break
+            except Exception:
+                pass
+
+        if has_arabic and "m3" not in selected_model_key and "multilingual" not in selected_model_key:
+            st.warning("⚠️ Arabic detected. Select `bge-m3` before ingesting.")
+
+    if st.button("📥 Ingest all & switch", use_container_width=True, type="primary"):
+        if not uploaded_files:
+            st.warning("Please select at least one file first.")
+        else:
+            os.makedirs("data", exist_ok=True)
+            doc_paths = []
+
+            for uploaded in uploaded_files:
+                ext = os.path.splitext(uploaded.name)[1].lower()
+                safe = uploaded.name.replace(" ", "_").replace(ext, "")
+                doc_path = f"data/{safe}{ext}"
+                with open(doc_path, "wb") as f:
+                    f.write(uploaded.read())
+                doc_paths.append(doc_path)
+
+            st.info(f"Files: {[os.path.basename(p) for p in doc_paths]}")
+            st.caption(f"Using embedding model: `{selected_model_key}`")
+
+            coll = f"multi_{selected_model_key}_{int(time.time())}_{chunk_size}_{chunk_overlap}"
+
+            with st.spinner(f"Ingesting {len(doc_paths)} document(s)..."):
+                try:
+                    if len(doc_paths) == 1:
+                        counts = {os.path.basename(doc_paths[0]):
+                                  ingest_pdf(doc_paths[0], coll,
+                                             chunk_size=chunk_size,
+                                             chunk_overlap=chunk_overlap,
+                                             embedding_model_key=selected_model_key)}
+                    else:
+                        counts = ingest_multiple(
+                            doc_paths, coll,
+                            chunk_size=chunk_size,
+                            chunk_overlap=chunk_overlap,
+                            embedding_model_key=selected_model_key,
+                        )
+
+                    set_active_collection(coll, selected_model_key)
+
+                    source_docs = [name for name in counts.keys() if not name.startswith("_")]
+
+                    new_tid = create_chat(
+                        "New Chat",
+                        embedding_model_key=selected_model_key,
+                        collection_name=coll,
+                        source_documents=source_docs,
+                    )
+
+                    st.session_state.messages = []
+                    st.session_state.thread_id = new_tid
+                    st.session_state.collection = coll
+                    st.session_state.embedding_model_key = selected_model_key
+
+                    summary = "\n".join(f"- **{name}**: {n} chunks"
+                                        for name, n in counts.items()
+                                        if not name.startswith("_"))
+                    st.success(f"✅ Ingested {len(doc_paths)} doc(s) with `{selected_model_key}`:\n\n{summary}")
+                except Exception as e:
+                    st.error(f"❌ Ingestion failed: {e}")
+
+
+# ============================================================
+# MAIN AREA
+# ============================================================
+
+# ---------- Active chat metadata bar ----------
+current_meta = get_chat_meta(st.session_state.thread_id)
+if current_meta:
+    docs = current_meta.get("source_documents") or []
+    model = current_meta.get("embedding_model_key", "?")
+
+    col1, col2 = st.columns([4, 1])
+    with col1:
+        if docs:
+            st.markdown("📚 **Querying:** " + ", ".join(f"`{d}`" for d in docs))
+        else:
+            st.caption("📚 No documents linked to this chat.")
+    with col2:
+        st.markdown(f"🧠 `{model}`")
+
+if not st.session_state.messages:
+    render_empty_state()
+    st.divider()
+
+
+# ---------- Hydrate messages from LangGraph state ----------
+if not st.session_state.messages:
+    config = {"configurable": {"thread_id": st.session_state.thread_id}}
+    try:
+        state = rag_app.get_state(config)
+        if state and state.values.get("messages"):
+            for msg in state.values["messages"]:
+                role = "user" if isinstance(msg, HumanMessage) else "assistant"
+                entry = {"role": role, "content": msg.content}
+                # Read attached chart data + debug from the message
+                if role == "assistant":
+                    entry["chart_data"] = msg.additional_kwargs.get("chart_data")
+                    entry["debug"] = msg.additional_kwargs.get("debug")
+                st.session_state.messages.append(entry)
+    except Exception:
+        pass
+
+
+# ---------- Render prior messages ----------
+for i, msg in enumerate(st.session_state.messages):
+    with st.chat_message(msg["role"]):
+        display_text(msg["content"])
+
+        if msg.get("chart_data"):
+            render_chart(msg["chart_data"], key=f"chart_msg_{i}")
+
+        if show_debug and msg.get("debug"):
+            render_debug_panel(msg["debug"])
+        
+
+
+# ---------- Chat input ----------
+if prompt := st.chat_input("Ask about the documents..."):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        display_text(prompt)
+
+    with st.chat_message("assistant"):
+        with st.spinner("Thinking..."):
+            config = {"configurable": {"thread_id": st.session_state.thread_id}}
+            result = rag_app.invoke(
+                {
+                    "messages": [HumanMessage(content=prompt)],
+                    "use_expansion": use_expansion,
+                    "top_k": top_k,
+                    "temperature": temperature,
+                    "llm_key": st.session_state.llm_key,
+                },
+                config=config,
+            )
+            last = result["messages"][-1]
+            answer = last.content
+            chart_data = last.additional_kwargs.get("chart_data")
+            debug = last.additional_kwargs.get("debug", {}) or {}
+
+        display_text(answer)
+        if chart_data:
+            render_chart(chart_data, key=f"chart_live_{st.session_state.thread_id}")
+
+        if show_debug and debug:
+            render_debug_panel(debug)
+
+    st.session_state.messages.append({
+        "role": "assistant",
+        "content": answer,
+        "chart_data": chart_data,
+        "debug": debug,
+    })
+
+    chats = load_chats()
+    if chats.get(st.session_state.thread_id, {}).get("title") == "New Chat":
+        new_title = prompt[:30] + ("..." if len(prompt) > 30 else "")
+        rename_chat(st.session_state.thread_id, new_title)

@@ -1,0 +1,17 @@
+#Folder:
+
+__pycache__/
+chroma_db/
+chroma_db_bge_m3/
+chroma_db_bge_m3_2025/
+chroma_db_bge_m3_final/
+data/
+models/
+p1/
+
+#files:
+
+.env
+
+
+
