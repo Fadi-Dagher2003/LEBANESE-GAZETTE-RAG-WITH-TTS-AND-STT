@@ -7,7 +7,6 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-import base64
 from langchain_core.messages import HumanMessage
 
 from ingest import ingest_pdf, ingest_multiple
@@ -18,6 +17,12 @@ from chat_manager import (
 from config import (
     EMBEDDING_MODELS, DEFAULT_EMBEDDING,
     LLM_PROVIDERS, DEFAULT_LLM,
+)
+from voice import voice_client
+from voice.voice_client import VoiceServiceError
+from gazette_theme import (
+    inject_theme, render_masthead, render_sources_strip, render_empty_state,
+    sidebar_section, highlight_active_chat,
 )
 
 # Near top of app.py, before rendering anything
@@ -38,6 +43,93 @@ SUPPORTED_CHART_TYPES = {
     "bar", "barh", "horizontal_bar", "column",
     "line", "area", "pie", "donut", "scatter", "table",
 }
+# Language of the user's spoken question (Whisper). Answers are always
+# spoken in the language they are written in (auto-detected by the TTS service).
+STT_LANGUAGES = {"Arabic": "ar", "English": "en", "Auto-detect": "auto"}
+AVATARS = {"user": ":material/person:", "assistant": ":material/account_balance:"}
+MAX_CACHED_AUDIO = 40  # answers kept in memory for replay
+AUDIO_SWITCH_MARGIN = 0.3  # seconds; covers browser load time between sentences
+
+
+# ============================================================
+# VOICE (STT / TTS services)
+# ============================================================
+@st.cache_data(ttl=15, show_spinner=False)
+def voice_status() -> dict:
+    return {"stt": voice_client.stt_health(), "tts": voice_client.tts_health()}
+
+
+def transcribe_recording(audio_file) -> Optional[str]:
+    """Turn a chat-input recording into text. Returns None if nothing usable."""
+    language = STT_LANGUAGES[st.session_state.voice_lang]
+    with st.spinner("🎤 Transcribing..."):
+        try:
+            text = voice_client.transcribe(audio_file.getvalue(), language)
+        except VoiceServiceError as e:
+            st.warning(f"🎤 {e}")
+            return None
+    if not text:
+        st.warning("🎤 I couldn't hear any speech in that recording. Please try again.")
+        return None
+    return text
+
+
+def play_answer_audio(text: str, cache_key: tuple) -> None:
+    """Speak an answer sentence by sentence.
+
+    Each sentence starts playing as soon as it is generated, and the next one
+    is generated while the current one plays, so speech starts within seconds
+    instead of after the whole answer is synthesized. The joined audio is
+    cached so the answer can be replayed later without regenerating it.
+    """
+    status = st.empty()
+    player = st.empty()
+
+    status.caption("🔊 Preparing voice...")
+    try:
+        sentences, lang = voice_client.prepare(text)
+    except VoiceServiceError as e:
+        status.caption(f"🔇 {e}")
+        return
+    if not sentences:
+        status.empty()
+        return
+
+    parts, plays_until = [], 0.0
+    for n, sentence in enumerate(sentences, 1):
+        status.caption(f"🔊 Speaking... ({n}/{len(sentences)})")
+        try:
+            wav = voice_client.speak(sentence, lang, clean=False)
+        except VoiceServiceError as e:
+            status.caption(f"🔇 {e}")
+            break
+        if not wav:
+            continue
+
+        # Let the previous sentence finish before swapping in the next one.
+        wait = plays_until - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        player.audio(wav, format="audio/wav", autoplay=True)
+        plays_until = time.monotonic() + voice_client.wav_duration(wav) + AUDIO_SWITCH_MARGIN
+        parts.append(wav)
+    else:
+        status.empty()
+
+    if parts:
+        cache = st.session_state.audio_cache
+        cache[cache_key] = voice_client.concat_wavs(parts)
+        while len(cache) > MAX_CACHED_AUDIO:
+            cache.pop(next(iter(cache)))
+
+
+def render_message_audio(text: str, cache_key: tuple) -> None:
+    """Replay a cached answer, or offer a button to synthesize it on demand."""
+    wav = st.session_state.audio_cache.get(cache_key)
+    if wav:
+        st.audio(wav, format="audio/wav")
+    elif st.button("Listen", icon=":material/volume_up:", key=f"tts_{cache_key[0]}_{cache_key[1]}"):
+        play_answer_audio(text, cache_key)
 
 
 # ============================================================
@@ -242,121 +334,9 @@ def _show_fig(fig: go.Figure, key: str = None) -> None:
         key=key,
     )
 
-# ============================================================
-# CUSTOM UI
-# ============================================================
-def inject_css() -> None:
-    st.markdown(
-        """
-        <style>
-        /* ---------- App background ---------- */
-        .stApp {
-            background: radial-gradient(1200px 600px at 85% -10%, rgba(88,101,242,0.10), transparent 60%),
-                        radial-gradient(900px 500px at -10% 10%, rgba(255,75,75,0.06), transparent 60%);
-        }
-
-        /* ---------- Header ---------- */
-        .app-header {
-            padding: 1.1rem 1.4rem 1rem 1.4rem;
-            border-radius: 16px;
-            
-            color: Black;
-            margin-bottom: 1.1rem;
-            
-        }
-        .app-header h1 { font-size: 1.5rem; margin: 0; font-weight: 700; letter-spacing: -0.02em; }
-        .app-header p  { margin: 0.2rem 0 0 0; opacity: 0.88; font-size: 0.92rem; }
-
-        /* ---------- Chat bubbles ---------- */
-        [data-testid="stChatMessage"] {
-            border-radius: 16px !important;
-            padding: 0.35rem 0.6rem !important;
-        }
-        [data-testid="stChatMessage"][data-testid*="user"],
-        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
-            background: rgba(88,101,242,0.06);
-        }
-
-        /* ---------- Sidebar ---------- */
-        [data-testid="stSidebar"] {
-            background: linear-gradient(180deg, rgba(88,101,242,0.06), rgba(0,0,0,0) 40%);
-        }
-        [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 {
-            letter-spacing: -0.01em;
-        }
-
-        /* ---------- New chat button ---------- */
-        div[data-testid="stButton"] > button[kind="primary"],
-        button[kind="primary"] {
-            background: linear-gradient(120deg, #5865F2, #7b6cf0);
-            border: none;
-            border-radius: 10px;
-            font-weight: 600;
-        }
-        div[data-testid="stButton"] > button:hover { transform: translateY(-1px); }
-
-        /* ---------- Empty-state hero ---------- */
-        .hero {
-            text-align: center;
-            padding: 2.4rem 1rem 1.6rem 1rem;
-            color: #666;
-        }
-        .hero .big { font-size: 3rem; margin-bottom: 0.4rem; }
-        .hero .title { font-size: 1.35rem; font-weight: 700; color: #333; margin-bottom: 0.3rem; }
-        .hero .sub { font-size: 0.95rem; }
-        .hint-card {
-            display: inline-block;
-            background: rgba(88,101,242,0.07);
-            border: 1px solid rgba(88,101,242,0.18);
-            border-radius: 10px;
-            padding: 0.45rem 0.9rem;
-            margin: 0.25rem;
-            font-size: 0.85rem;
-            color: #444;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def render_header() -> None:
-    # Convert local image to base64 for direct HTML embedding
-    with open("Header_logo.jpg", "rb") as f:
-        img_base64 = base64.b64encode(f.read()).decode()
-
-    st.markdown(
-        f"""
-        <div class="app-header" style="margin-bottom: 0; text-align: center;">
-          <img src="data:image/jpeg;base64,{img_base64}" style="width: 50%; border-radius: 12px; margin-bottom: 10px;">
-          <h1>Lebanese Gazzete Assistant</h1>
-          <p>Chat with your documents in English & Arabic — powered by Groq.</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def render_empty_state() -> None:
-    st.markdown(
-        """
-        <div class="hero">
-          <div class="big">📄💬</div>
-          <div class="title">Start the conversation</div>
-          <div class="sub">Upload documents in the sidebar, then ask anything about them.</div>
-          <div style="margin-top:0.9rem;">
-            <span class="hint-card">📊 “Give me a pie chart of sales by region”</span>
-            <span class="hint-card">🔢 “What was the total revenue in 2024?”</span>
-            <span class="hint-card">🌍 Arabic & English supported</span>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
 
 def render_debug_panel(debug: dict) -> None:
-    with st.expander("🔍 Retrieval debug"):
+    with st.expander("Retrieval debug", icon=":material/manage_search:"):
         st.write(f"**Search query:** `{debug.get('search_query', '')}`")
         st.write(f"**Intent:** `{debug.get('intent', '?')}`")
         st.write(f"**Embedding:** `{debug.get('embedding_model_key', '?')}`")
@@ -398,9 +378,9 @@ def render_debug_panel(debug: dict) -> None:
 # ============================================================
 # PAGE CONFIG
 # ============================================================
-st.set_page_config(page_title="ChatBot Assistant", page_icon="📜", layout="wide")
-inject_css()
-render_header()
+st.set_page_config(page_title="Lebanese Gazette Assistant", page_icon="📜", layout="wide")
+inject_theme()
+render_masthead()
 
 
 # ---------- Session State ----------
@@ -412,6 +392,12 @@ if "llm_key" not in st.session_state:
     st.session_state.llm_key = DEFAULT_LLM
 if "collection" not in st.session_state:
     st.session_state.collection = None
+if "voice_autoplay" not in st.session_state:
+    st.session_state.voice_autoplay = True
+if "voice_lang" not in st.session_state:
+    st.session_state.voice_lang = "Arabic"
+if "audio_cache" not in st.session_state:
+    st.session_state.audio_cache = {}  # (thread_id, message_index) -> wav bytes
 
 if "thread_id" not in st.session_state:
     chats = load_chats()
@@ -435,9 +421,9 @@ if "thread_id" not in st.session_state:
 
 # ---------- Sidebar ----------
 with st.sidebar:
-    st.header("💬 Chats")
+    sidebar_section("Chats")
 
-    if st.button("➕ New Chat", use_container_width=True, type="primary"):
+    if st.button("New chat", icon=":material/add:", use_container_width=True, type="primary"):
         new_id = create_chat(
             "New Chat",
             embedding_model_key=st.session_state.embedding_model_key,
@@ -447,16 +433,14 @@ with st.sidebar:
         st.session_state.messages = []
         st.rerun()
 
-    st.divider()
-
     chats = load_chats()
     sorted_chats = sorted(chats.items(), key=lambda x: x[1]["created"], reverse=True)
+    highlight_active_chat(st.session_state.thread_id)
 
     for tid, meta in sorted_chats:
-        is_active = tid == st.session_state.thread_id
-        label = f"{'🟢 ' if is_active else ''}{meta['title'][:25]}"
+        label = meta["title"][:25]
 
-        col1, col2 = st.columns([5, 1])
+        col1, col2 = st.columns([5, 1], vertical_alignment="center")
         with col1:
             if st.button(label, key=f"chat_{tid}", use_container_width=True):
                 st.session_state.thread_id = tid
@@ -479,7 +463,7 @@ with st.sidebar:
                 st.rerun()
 
         with col2:
-            if st.button("🗑", key=f"del_{tid}"):
+            if st.button(":material/delete:", key=f"del_{tid}", help="Delete this chat", type="tertiary"):
                 delete_chat(tid)
                 if st.session_state.thread_id == tid:
                     remaining = load_chats()
@@ -501,10 +485,8 @@ with st.sidebar:
                     st.session_state.messages = []
                 st.rerun()
 
-    st.divider()
-
     # ----- LLM Model -----
-    st.header("🤖 LLM Model")
+    sidebar_section("Language model")
 
     llm_keys = list(LLM_PROVIDERS.keys())
     default_llm_idx = (
@@ -526,10 +508,8 @@ with st.sidebar:
 
     st.caption(f"Model: `{LLM_PROVIDERS[selected_llm]['model']}`")
 
-    st.divider()
-
     # ----- Embedding Model -----
-    st.header("🧠 Embedding Model")
+    sidebar_section("Embedding model")
     model_keys = list(EMBEDDING_MODELS.keys())
     default_index = (
         model_keys.index(st.session_state.embedding_model_key)
@@ -551,19 +531,33 @@ with st.sidebar:
     if selected_model_key != st.session_state.embedding_model_key:
         st.session_state.embedding_model_key = selected_model_key
 
-    st.divider()
-
     # ----- LLM Settings -----
-    with st.expander("⚙️ Settings"):
+    sidebar_section("Settings")
+    with st.expander("Retrieval & generation", icon=":material/tune:"):
         use_expansion = st.checkbox("Query expansion", value=False)
         top_k = st.slider("Top-K chunks", 1, 10, 3)
         temperature = st.slider("Temperature", 0.0, 1.0, 0.1, 0.05)
         show_debug = st.checkbox("Show retrieval debug", value=True)
 
-    st.divider()
+    # ----- Voice -----
+    sidebar_section("Voice")
+    status = voice_status()
+    st.caption(
+        f"Speech-to-text {'🟢' if status['stt'] else '🔴'} · "
+        f"Text-to-speech {'🟢' if status['tts'] else '🔴'}"
+    )
+    if not (status["stt"] and status["tts"]):
+        st.caption("Start the voice services with `start_all.ps1`.")
+    st.checkbox("Auto-speak answers", key="voice_autoplay")
+    st.selectbox(
+        "Spoken question language",
+        options=list(STT_LANGUAGES),
+        key="voice_lang",
+        help="Language you speak into the mic. Answers are read in the language they are written in.",
+    )
 
     # ----- Document Upload -----
-    st.header("📄 Documents")
+    sidebar_section("Documents")
     st.caption(f"Current: `{st.session_state.get('collection', 'none')}`")
 
     chunk_size = st.slider("Chunk size", 500, 2500, 1400, 100)
@@ -591,7 +585,7 @@ with st.sidebar:
         if has_arabic and "m3" not in selected_model_key and "multilingual" not in selected_model_key:
             st.warning("⚠️ Arabic detected. Select `bge-m3` before ingesting.")
 
-    if st.button("📥 Ingest all & switch", use_container_width=True, type="primary"):
+    if st.button("Ingest all & switch", icon=":material/upload_file:", use_container_width=True, type="primary"):
         if not uploaded_files:
             st.warning("Please select at least one file first.")
         else:
@@ -658,21 +652,10 @@ with st.sidebar:
 # ---------- Active chat metadata bar ----------
 current_meta = get_chat_meta(st.session_state.thread_id)
 if current_meta:
-    docs = current_meta.get("source_documents") or []
-    model = current_meta.get("embedding_model_key", "?")
-
-    col1, col2 = st.columns([4, 1])
-    with col1:
-        if docs:
-            st.markdown("📚 **Querying:** " + ", ".join(f"`{d}`" for d in docs))
-        else:
-            st.caption("📚 No documents linked to this chat.")
-    with col2:
-        st.markdown(f"🧠 `{model}`")
-
-if not st.session_state.messages:
-    render_empty_state()
-    st.divider()
+    render_sources_strip(
+        current_meta.get("source_documents") or [],
+        current_meta.get("embedding_model_key", "?"),
+    )
 
 
 # ---------- Hydrate messages from LangGraph state ----------
@@ -692,27 +675,54 @@ if not st.session_state.messages:
     except Exception:
         pass
 
+hero = st.empty()
+if not st.session_state.messages:
+    with hero.container():
+        render_empty_state()
+
 
 # ---------- Render prior messages ----------
 for i, msg in enumerate(st.session_state.messages):
-    with st.chat_message(msg["role"]):
+    with st.chat_message(msg["role"], avatar=AVATARS[msg["role"]]):
         display_text(msg["content"])
+        if msg.get("voice"):
+            st.caption(":material/mic: Asked by voice")
 
         if msg.get("chart_data"):
             render_chart(msg["chart_data"], key=f"chart_msg_{i}")
 
         if show_debug and msg.get("debug"):
             render_debug_panel(msg["debug"])
-        
+
+        if msg["role"] == "assistant":
+            render_message_audio(msg["content"], (st.session_state.thread_id, i))
 
 
-# ---------- Chat input ----------
-if prompt := st.chat_input("Ask about the documents..."):
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
+# ---------- Chat input (type, or press the mic to speak) ----------
+submission = st.chat_input(
+    "Ask about the documents...",
+    accept_audio=True,
+    audio_sample_rate=16000,
+)
+
+prompt, from_voice = None, False
+if submission is not None:
+    prompt = (submission.text or "").strip() or None
+    if prompt is None and submission.audio is not None:
+        prompt = transcribe_recording(submission.audio)
+        from_voice = prompt is not None
+
+if prompt:
+    st.session_state.messages.append(
+        {"role": "user", "content": prompt, "voice": from_voice}
+    )
+    hero.empty()  # the welcome panel gives way to the first question
+    with st.chat_message("user", avatar=AVATARS["user"]):
         display_text(prompt)
+        if from_voice:
+            st.caption(":material/mic: Asked by voice")
 
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant", avatar=AVATARS["assistant"]):
         with st.spinner("Thinking..."):
             config = {"configurable": {"thread_id": st.session_state.thread_id}}
             result = rag_app.invoke(
@@ -736,6 +746,13 @@ if prompt := st.chat_input("Ask about the documents..."):
 
         if show_debug and debug:
             render_debug_panel(debug)
+
+        # Text is already on screen; now add the voice.
+        audio_key = (st.session_state.thread_id, len(st.session_state.messages))
+        if st.session_state.voice_autoplay:
+            play_answer_audio(answer, audio_key)
+        else:
+            render_message_audio(answer, audio_key)
 
     st.session_state.messages.append({
         "role": "assistant",

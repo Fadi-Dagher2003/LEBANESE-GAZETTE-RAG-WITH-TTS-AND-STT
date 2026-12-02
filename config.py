@@ -20,7 +20,7 @@ LLM_PROVIDERS = {
     "qwen-3.8-27b": {
         "provider": "groq",
         "model": "qwen/qwen3.8-27b",
-        "label": "Qwen 3 8B (Local Ollama best)",
+        "label": "qwen-3.8-27b",
     },
     
     # Local Ollama models
@@ -133,3 +133,7 @@ TOTAL_CANDIDATES = 15
 CHUNK_SIZE = 1400
 CHUNK_OVERLAP = 200
 MIN_WORDS = 0
+
+# Voice services (see voice/stt_server.py and voice/tts_server.py)
+STT_URL = os.getenv("STT_URL", "http://127.0.0.1:8001")
+TTS_URL = os.getenv("TTS_URL", "http://127.0.0.1:8002")

@@ -1,7 +1,0 @@
-﻿model,avg_consensus_score,avg_latency_sec,avg_prompt_tokens,avg_output_tokens,avg_tokens_per_second,successful_questions
-gpt-oss-20b,5.0,1.814,974.5,181.25,89.68,4
-gpt-oss-120b,4.75,2.763,974.5,225.0,68.608,4
-phi4-mini,4.75,3.658,1055.75,108.75,30.572,4
-qwen2.5,4.75,3.785,1025.75,111.0,28.932,4
-qwen3-8b,4.75,19.16,1009.5,198.75,9.565,4
-qwen-3.8-27b,4.25,1.868,974.5,234.75,110.968,4

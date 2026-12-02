@@ -1,0 +1,24 @@
+# Newsprint theme for the Lebanese Gazette Assistant.
+# Fonts are loaded from Google Fonts in gazette_theme.py; without internet the
+# browser falls back to Georgia / the system Arabic font.
+
+[theme]
+base = "light"
+primaryColor = "#16643A"              # cedar green: buttons, sliders, focus
+backgroundColor = "#F4EEDF"           # newsprint
+secondaryBackgroundColor = "#EAE2CE"  # inputs, expanders, code
+textColor = "#1E1B16"                 # ink
+linkColor = "#9A1F25"                 # flag red, darkened
+borderColor = "#D3C8AE"
+codeBackgroundColor = "#ECE4D1"
+# Names are quoted: "Source Serif 4" unquoted is invalid CSS (bare number).
+font = "'Source Serif 4', 'Noto Naskh Arabic', Georgia, serif"
+headingFont = "'Playfair Display', Amiri, Georgia, serif"
+baseRadius = "small"
+showWidgetBorder = true
+showSidebarBorder = true
+
+[theme.sidebar]
+backgroundColor = "#EBE3CF"
+secondaryBackgroundColor = "#F7F2E6"
+borderColor = "#CFC3A6"
