@@ -190,6 +190,11 @@ def _get_llm(temperature: float, llm_key: str = DEFAULT_LLM):
 # ============================================================
 # RETRIEVAL
 # ============================================================
+def _chunk_key(d: Document) -> str:
+    """Stable id of a chunk (BM25 and Chroma return different Document objects)."""
+    return d.metadata.get("content_hash") or str(hash(d.page_content))
+
+
 def _bm25_search(query, max_k=TOTAL_CANDIDATES):
     tokens = tokenize(query) or re.findall(r"[\u0600-\u06FF\w]+", query.lower())
     scores = _state["bm25"].get_scores(tokens)
@@ -197,25 +202,35 @@ def _bm25_search(query, max_k=TOTAL_CANDIDATES):
     return [_state["chunks"][i] for i in top if scores[i] > 0]
 
 
-def hybrid_rerank_search(query, top_n=TOP_K):
+def hybrid_rerank_search(query, top_n=TOP_K, exclude=None):
+    """BM25 + vector candidates, reranked by the cross-encoder.
+
+    exclude: chunk keys (see _chunk_key) to skip, so a retry searches
+    different chunks than the ones already tried.
+    """
+    exclude = exclude or set()
+
     # Direct table lookup: "table 1" → return that chunk
     table_nums = re.findall(r"table\s*(\d+)", query.lower())
     if table_nums:
-        matched, seen_hashes = [], set()
+        matched, seen_hashes = [], set(exclude)
         for c in _state["chunks"]:
             if c.metadata.get("content_type") != "table":
                 continue
             if any(f"[TABLE {n}]" in c.page_content for n in table_nums):
-                h = c.metadata.get("content_hash") or id(c)
+                h = _chunk_key(c)
                 if h not in seen_hashes:
                     seen_hashes.add(h)
                     matched.append((c, 1.0))
         if matched:
             return matched[:top_n]
 
-    seen, candidates = set(), []
-    for d in _bm25_search(query):
-        k = d.metadata.get("content_hash")
+    # Excluded chunks still take top slots in both lists, so look further down.
+    seen, candidates = set(exclude), []
+    for d in _bm25_search(query, max_k=TOTAL_CANDIDATES + len(exclude)):
+        if len(candidates) >= TOTAL_CANDIDATES:
+            break
+        k = _chunk_key(d)
         if k not in seen:
             seen.add(k)
             candidates.append(d)
@@ -223,11 +238,11 @@ def hybrid_rerank_search(query, top_n=TOP_K):
     need = max(0, TOTAL_CANDIDATES - len(candidates))
     if need > 0:
         for d in _state["vectorstore"].similarity_search(
-            query, k=need + len(candidates)
+            query, k=need + len(candidates) + len(exclude)
         ):
             if len(candidates) >= TOTAL_CANDIDATES:
                 break
-            k = d.metadata.get("content_hash")
+            k = _chunk_key(d)
             if k not in seen:
                 seen.add(k)
                 candidates.append(d)
@@ -258,6 +273,89 @@ def _build_context(results):
         parts.append(f"{citation} {d.page_content}")
     return "\n\n---\n\n".join(parts)
 
+
+def _hits_debug(results) -> list[dict]:
+    return [
+        {
+            "rank": i + 1,
+            "source_name": d.metadata.get("source_name", "?"),
+            "page": d.metadata.get("page", "?"),
+            "source_url": d.metadata.get("source_url") or d.metadata.get("source"),
+            "content_type": d.metadata.get("content_type", "text"),
+            "score": round(float(s), 4),
+            "content": d.page_content,
+        }
+        for i, (d, s) in enumerate(results)
+    ]
+
+
+# ============================================================
+# "NO ANSWER" DETECTION + RETRY FALLBACK
+# ============================================================
+MAX_RETRIEVAL_ATTEMPTS = 3   # first search + up to 2 retries on new chunks
+FALLBACK_PASSAGES = 3        # passages shown when every attempt fails
+
+# Matched against the answer after normalize_arabic (أ→ا, ة→ه, ى→ي).
+_NO_ANSWER_RE = re.compile(
+    r"i don'?t have (?:that|this|the|any|enough) information"
+    r"|(?:not|isn'?t) (?:found|available|mentioned|provided) in the (?:provided )?(?:documents|context)"
+    r"|(?:documents|context) (?:does|do) not (?:contain|mention|provide)"
+    r"|no relevant information"
+    r"|لا تتوفر|لا يتوفر|غير متوفر|لا املك|ليس لدي|لا توجد (?:اي )?معلومات|لم اجد|لم يتم العثور|لا تحتوي",
+    re.IGNORECASE,
+)
+
+
+def _is_no_answer(answer: str) -> bool:
+    """True when the LLM returned nothing, or only said it has no information."""
+    text = (answer or "").strip()
+    if len(text) < 2:
+        return True
+    # A long answer that mentions a gap somewhere is still an answer.
+    return len(text) < 300 and bool(_NO_ANSWER_RE.search(normalize_arabic(text.lower())))
+
+
+def _closest_passages_answer(hits: list[dict], question: str) -> str:
+    """Last resort: quote the best passages found, with citations (no LLM)."""
+    arabic = bool(re.search(r"[؀-ۿ]", question))
+    if not hits:
+        return (
+            "لم أجد أي مقطع مرتبط بهذا السؤال في الوثائق. جرّب صياغة أخرى أو كلمات مفتاحية مختلفة."
+            if arabic else
+            "I couldn't find any passage related to this question in the documents. "
+            "Try rephrasing it or using different keywords."
+        )
+
+    intro = (
+        "لم أجد إجابة مباشرة على هذا السؤال في الوثائق. هذه أقرب المقاطع التي وجدتها:"
+        if arabic else
+        "I couldn't find a direct answer to this in the documents. "
+        "These are the closest passages I found:"
+    )
+    lines = [intro, ""]
+    for n, h in enumerate(hits[:FALLBACK_PASSAGES], 1):
+        excerpt = re.sub(r"\s+", " ", h.get("content", "")).strip()
+        if len(excerpt) > 350:
+            excerpt = excerpt[:350].rsplit(" ", 1)[0] + "…"
+        url = h.get("source_url")
+        if url and str(url).startswith("http"):
+            cite = f"[source: {url} ]"
+        else:
+            cite = f"[source: {h.get('source_name', '?')}, page {h.get('page', '?')}]"
+        lines.append(f"{n}. {excerpt} {cite}")
+    return "\n".join(lines)
+
+
+def _retry_queries(search_query: str, question: str) -> list[str]:
+    """Query variants for retries: expanded query, original question, bare keywords."""
+    variants = [search_query, question, " ".join(tokenize(question))]
+    out = []
+    for v in variants:
+        v = (v or "").strip()
+        if v and v not in out:
+            out.append(v)
+    return out or [question]
+
 # ============================================================
 # GRAPH STATE
 # ============================================================
@@ -273,6 +371,7 @@ class RAGState(TypedDict):
     chart_data: dict
     computed_result: str
     debug: dict
+    seen_chunks: list   # keys of chunks already given to the LLM this turn
 
 
 # ============================================================
@@ -537,6 +636,7 @@ def reset_turn_node(state: RAGState):
         "computed_result": None,
         "chart_data": None,
         "debug": {},
+        "seen_chunks": [],
     }
 
 def retrieve_node(state: RAGState):
@@ -553,21 +653,14 @@ def retrieve_node(state: RAGState):
         "search_query": query,
         "embedding_model_key": _state.get("embedding_model_key"),
         "llm_key": state.get("llm_key", DEFAULT_LLM),
-        "hits": [
-            {
-                "rank": i + 1,
-                "source_name": d.metadata.get("source_name", "?"),
-                "page": d.metadata.get("page", "?"),
-                "source_url": d.metadata.get("source_url") or d.metadata.get("source"),
-                "content_type": d.metadata.get("content_type", "text"),
-                "score": round(float(s), 4),
-                "content": d.page_content,
-            }
-            for i, (d, s) in enumerate(results)
-        ],
+        "hits": _hits_debug(results),
         "chart_data": state.get("chart_data"),
     }
-    return {"context": context, "debug": debug}
+    return {
+        "context": context,
+        "debug": debug,
+        "seen_chunks": [_chunk_key(d) for d, _ in results],
+    }
 
 
 def compute_stats_node(state: RAGState):
@@ -686,8 +779,6 @@ def generate_answer_node(state: RAGState):
 
     context = state.get("context", "")
     computed = state.get("computed_result")
-    if computed:
-        context = f"Computed result:\n{computed}\n\nSource tables:\n{context}"
 
     llm = _get_llm(
         state.get("temperature", 0.1),
@@ -704,7 +795,7 @@ def generate_answer_node(state: RAGState):
         "- At the end of each factual sentence, add: [source: <url>]\n"
         "- Use the URL exactly as given in the context. Do not invent or modify URLs.\n"
         "- If no URL is present, cite [source: <filename>, page <page>].\n"
-        "- make the URL formt clickable add spaces at the end of the URL"
+        "- make the URL formt clickable add spaces at the end of the URL\n"
         "- If the context lacks the answer, reply: "
         "'I don't have that information in the provided documents.'\n\n"
         "'always reply with something from retreived documents'\n\n"
@@ -715,14 +806,58 @@ def generate_answer_node(state: RAGState):
     ])
     ans_chain = ans_prompt | llm | StrOutputParser()
 
-    answer = ans_chain.invoke({
-        "context": context,
-        "question": last_user,
-        "chat_history": state["messages"][:-1],
-    })
+    def ask(ctx: str) -> str:
+        if computed:
+            ctx = f"Computed result:\n{computed}\n\nSource tables:\n{ctx}"
+        try:
+            return ans_chain.invoke({
+                "context": ctx,
+                "question": last_user,
+                "chat_history": state["messages"][:-1],
+            })
+        except Exception as e:  # API error / timeout: treat as "no answer" and retry
+            print(f"[rag] answer generation failed: {e}")
+            return ""
+
+    base_debug = state.get("debug", {}) or {}
+    hits = base_debug.get("hits", [])
+    all_hits = list(hits)
+    seen = set(state.get("seen_chunks") or [])
+    search_query = state.get("search_query") or last_user
+    queries = _retry_queries(search_query, last_user)
+    top_k = state.get("top_k", TOP_K)
+
+    answer = ask(context)
+    attempts = [{"query": search_query, "hits": len(hits), "answered": not _is_no_answer(answer)}]
+
+    # Nothing useful came back: search again on chunks not tried yet,
+    # with a different form of the question each time.
+    while _is_no_answer(answer) and len(attempts) < MAX_RETRIEVAL_ATTEMPTS:
+        query = queries[len(attempts) % len(queries)]
+        results = hybrid_rerank_search(query, top_n=top_k * 2, exclude=seen)
+        if not results:
+            attempts.append({"query": query, "hits": 0, "answered": False})
+            continue
+        seen.update(_chunk_key(d) for d, _ in results)
+        hits = _hits_debug(results)
+        all_hits.extend(hits)
+        answer = ask(_build_context(results))
+        attempts.append({"query": query, "hits": len(hits), "answered": not _is_no_answer(answer)})
+        print(f"[rag] retry {len(attempts) - 1}: '{query[:60]}' -> "
+              f"{'answered' if attempts[-1]['answered'] else 'no answer'}")
+
+    # Still nothing: never return an empty reply; quote the closest passages.
+    fallback = _is_no_answer(answer)
+    if fallback:
+        best = sorted(all_hits, key=lambda h: h["score"], reverse=True)
+        answer = _closest_passages_answer(best, last_user)
+        hits = best[:FALLBACK_PASSAGES]
 
     debug = {
-        **state.get("debug", {}),
+        **base_debug,
+        "hits": hits,                 # chunks behind the final answer
+        "attempts": attempts,
+        "fallback_passages": fallback,
         "intent": state.get("intent"),
         "computed_result": state.get("computed_result"),
         "chart_data": state.get("chart_data"),

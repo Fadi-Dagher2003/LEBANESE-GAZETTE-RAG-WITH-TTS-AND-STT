@@ -343,6 +343,16 @@ def render_debug_panel(debug: dict) -> None:
         st.write(f"**LLM:** `{debug.get('llm_key', '?')}`")
         if debug.get("computed_result"):
             st.write(f"**Computed:** `{debug['computed_result']}`")
+        attempts = debug.get("attempts") or []
+        if len(attempts) > 1:
+            st.write(f"**Searches:** {len(attempts)} (no answer on the first chunks, retried on new ones)")
+            for n, a in enumerate(attempts, 1):
+                st.caption(
+                    f"{n}. `{a['query'][:80]}` · {a['hits']} chunks · "
+                    f"{'answered' if a['answered'] else 'no answer'}"
+                )
+        if debug.get("fallback_passages"):
+            st.caption("No search produced an answer; showing the closest passages instead.")
 
         hits = debug.get("hits") or []
         if not hits:
