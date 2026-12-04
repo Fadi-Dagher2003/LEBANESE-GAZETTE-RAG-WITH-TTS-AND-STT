@@ -255,5 +255,29 @@
     "collection_name": null,
     "source_documents": [],
     "llm_key": null
+  },
+  "5f42de56-3a52-4f6f-a9dc-83cb608a212f": {
+    "title": "New Chat",
+    "created": "2026-12-02T18:01:46.219805",
+    "embedding_model_key": "bge-m3",
+    "collection_name": null,
+    "source_documents": [],
+    "llm_key": null
+  },
+  "c20a3f19-6a6a-4989-b334-c1dccae2e475": {
+    "title": "علي ماذا يحتوي هذا الملف؟",
+    "created": "2026-12-02T18:04:28.089131",
+    "embedding_model_key": "bge-m3",
+    "collection_name": null,
+    "source_documents": [],
+    "llm_key": null
+  },
+  "a6712e93-d6a2-4296-8d3e-9437eaa4a679": {
+    "title": "2025",
+    "created": "2026-12-04T09:00:06.447437",
+    "embedding_model_key": "bge-m3",
+    "collection_name": null,
+    "source_documents": [],
+    "llm_key": null
   }
 }

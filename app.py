@@ -33,7 +33,15 @@ active = st.session_state.get("collection") or COLLECTION_NAME
 model_key = st.session_state.get("embedding_model_key") or DEFAULT_EMBEDDING
 
 if _state.get("collection") != active:
-    set_active_collection(active, model_key)
+    try:
+        set_active_collection(active, model_key)
+    except Exception as e:
+        # Stale collection saved with an old chat: fall back to the default one.
+        st.warning(f"Could not load collection '{active}': {e}. Using '{COLLECTION_NAME}' instead.")
+        st.session_state.collection = COLLECTION_NAME
+        st.session_state.embedding_model_key = DEFAULT_EMBEDDING
+        if _state.get("collection") != COLLECTION_NAME:
+            set_active_collection(COLLECTION_NAME, DEFAULT_EMBEDDING)
 
 # ============================================================
 # CONSTANTS
@@ -48,7 +56,7 @@ SUPPORTED_CHART_TYPES = {
 STT_LANGUAGES = {"Arabic": "ar", "English": "en", "Auto-detect": "auto"}
 AVATARS = {"user": ":material/person:", "assistant": ":material/account_balance:"}
 MAX_CACHED_AUDIO = 40  # answers kept in memory for replay
-AUDIO_SWITCH_MARGIN = 0.3  # seconds; covers browser load time between sentences
+AUDIO_SWITCH_MARGIN = 0.3  # seconds; covers browser load time between parts
 
 
 # ============================================================
@@ -75,12 +83,13 @@ def transcribe_recording(audio_file) -> Optional[str]:
 
 
 def play_answer_audio(text: str, cache_key: tuple) -> None:
-    """Speak an answer sentence by sentence.
+    """Speak an answer in parts that grow without gaps.
 
-    Each sentence starts playing as soon as it is generated, and the next one
-    is generated while the current one plays, so speech starts within seconds
-    instead of after the whole answer is synthesized. The joined audio is
-    cached so the answer can be replayed later without regenerating it.
+    The first clause plays as soon as it is generated. Later parts are
+    generated in the background while earlier ones play, each as large as can
+    be ready in time (see voice_client.start_speech_stream). Once the last
+    part has finished playing, the player is replaced by the whole answer as
+    one file (no autoplay) for replaying; the same file is cached for history.
     """
     status = st.empty()
     player = st.empty()
@@ -95,32 +104,42 @@ def play_answer_audio(text: str, cache_key: tuple) -> None:
         status.empty()
         return
 
-    parts, plays_until = [], 0.0
-    for n, sentence in enumerate(sentences, 1):
-        status.caption(f"🔊 Speaking... ({n}/{len(sentences)})")
-        try:
-            wav = voice_client.speak(sentence, lang, clean=False)
-        except VoiceServiceError as e:
-            status.caption(f"🔇 {e}")
-            break
-        if not wav:
-            continue
+    wavs, failed, last_end = [], False, 0.0
+    status.caption("🔊 Speaking...")
+    parts, stop = voice_client.start_speech_stream(sentences, lang, AUDIO_SWITCH_MARGIN)
+    try:
+        while True:
+            item = parts.get()
+            if item[0] == "done":
+                break
+            if item[0] == "error":
+                status.caption(f"🔇 {item[1]}")
+                failed = True
+                continue
+            _, wav, start_at = item
+            # Let the previous part finish before swapping in the next one.
+            wait = start_at - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            player.audio(wav, format="audio/wav", autoplay=True)
+            last_end = time.monotonic() + voice_client.wav_duration(wav)
+            wavs.append(wav)
+    finally:
+        stop.set()  # a rerun or new question abandons the remaining parts
 
-        # Let the previous sentence finish before swapping in the next one.
-        wait = plays_until - time.monotonic()
+    if wavs:
+        # Swap in the whole answer only after the last part has finished playing.
+        wait = last_end - time.monotonic()
         if wait > 0:
             time.sleep(wait)
-        player.audio(wav, format="audio/wav", autoplay=True)
-        plays_until = time.monotonic() + voice_client.wav_duration(wav) + AUDIO_SWITCH_MARGIN
-        parts.append(wav)
-    else:
-        status.empty()
-
-    if parts:
+        full = voice_client.concat_wavs(wavs)
+        player.audio(full, format="audio/wav")
         cache = st.session_state.audio_cache
-        cache[cache_key] = voice_client.concat_wavs(parts)
+        cache[cache_key] = full
         while len(cache) > MAX_CACHED_AUDIO:
             cache.pop(next(iter(cache)))
+    if not failed:
+        status.empty()
 
 
 def render_message_audio(text: str, cache_key: tuple) -> None:

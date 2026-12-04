@@ -4,6 +4,7 @@ import numpy as np
 import unicodedata
 import pandas as pd
 from typing import TypedDict, Annotated
+import chromadb
 from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -104,54 +105,60 @@ def set_active_collection(
     collection_name: str,
     embedding_model_key: str = DEFAULT_EMBEDDING,
 ):
+    """Load a collection and build its BM25 index.
+
+    Raises ValueError if the collection does not exist in CHROMA_DIR or is
+    empty. Nothing is created, and the currently loaded collection stays
+    active when loading fails.
+    """
+    client = chromadb.PersistentClient(path=CHROMA_DIR)
+    try:
+        client.get_collection(collection_name)
+    except Exception:
+        raise ValueError(f"Collection '{collection_name}' not found in {CHROMA_DIR}")
+
     print(f"Loading embedding model: {embedding_model_key}...")
     emb = _get_embedding_model(embedding_model_key)
-    
-    _state["vectorstore"] = Chroma(
-        persist_directory=CHROMA_DIR,
+    vectorstore = Chroma(
+        client=client,
         collection_name=collection_name,
         embedding_function=emb,
     )
-    
-    # ✅ PAGINATED FETCH TO AVOID SQLITE LIMIT
+
+    total_chunks = vectorstore._collection.count()
+    if total_chunks == 0:
+        raise ValueError(f"Collection '{collection_name}' is empty")
+
+    # Paginated fetch to stay under the SQLite variable limit
     print(f"Loading chunks from '{collection_name}' in batches...")
     all_chunks = []
     batch_size = 5000
     offset = 0
-    
-    # Get total count safely
-    total_chunks = _state["vectorstore"]._collection.count()
-    
     while offset < total_chunks:
-        # Fetch a safe batch
-        data = _state["vectorstore"].get(
+        data = vectorstore.get(
             limit=batch_size,
             offset=offset,
-            include=["documents", "metadatas"]
+            include=["documents", "metadatas"],
         )
-        
-        # Convert to Document objects
         for i in range(len(data["ids"])):
             all_chunks.append(Document(
                 page_content=data["documents"][i],
-                metadata=data["metadatas"][i]
+                metadata=data["metadatas"][i],
             ))
-        
         offset += batch_size
         print(f"  Loaded {min(offset, total_chunks)} / {total_chunks} chunks...")
 
-    _state["chunks"] = all_chunks
+    print("Building BM25 index...")
+    bm25 = BM25Okapi([tokenize(c.page_content) for c in all_chunks])
 
-    # Build BM25 Index safely
-    if _state["chunks"]:
-        print("Building BM25 index...")
-        _state["bm25"] = BM25Okapi([tokenize(c.page_content) for c in _state["chunks"]])
-    else:
-        print("⚠️ WARNING: Collection is empty!")
-        _state["bm25"] = None
-
-    _state["collection"] = collection_name
-    _state["embedding_model_key"] = embedding_model_key
+    # Switch only once everything is built
+    _state.update(
+        vectorstore=vectorstore,
+        chunks=all_chunks,
+        bm25=bm25,
+        collection=collection_name,
+        embedding_model_key=embedding_model_key,
+    )
     print(f"✅ Successfully loaded collection '{collection_name}' with {len(all_chunks)} chunks.")
 
 
@@ -196,6 +203,8 @@ def _chunk_key(d: Document) -> str:
 
 
 def _bm25_search(query, max_k=TOTAL_CANDIDATES):
+    if _state["bm25"] is None:
+        return []
     tokens = tokenize(query) or re.findall(r"[\u0600-\u06FF\w]+", query.lower())
     scores = _state["bm25"].get_scores(tokens)
     top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:max_k]

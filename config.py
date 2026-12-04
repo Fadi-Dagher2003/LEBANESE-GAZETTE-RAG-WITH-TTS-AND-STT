@@ -122,8 +122,8 @@ RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 #COLLECTION_NAME = "lebanese_gazette1"
 
 DOC_PATH = "data/2026Gzette.md"
-CHROMA_DIR = "./chroma_db_bge_m3_final"
-COLLECTION_NAME = "lebanese_gazette_bge_m3_final"
+CHROMA_DIR = "./chroma_db_bge_m3_final_new_local"
+COLLECTION_NAME = "lebanese_gazette_bge_m3_final_new_local"
 
 # Retrieval
 TOP_K = 3
