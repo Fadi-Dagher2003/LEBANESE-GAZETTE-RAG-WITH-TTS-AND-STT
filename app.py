@@ -10,13 +10,16 @@ import streamlit as st
 from langchain_core.messages import HumanMessage
 
 from ingest import ingest_pdf, ingest_multiple
-from rag_pipeline import rag_app, set_active_collection
+from rag_pipeline import (
+    rag_app, set_active_collection, available_filters, issues_for, issue_display,
+)
 from chat_manager import (
     load_chats, create_chat, rename_chat, delete_chat, get_chat_meta,
 )
 from config import (
     EMBEDDING_MODELS, DEFAULT_EMBEDDING,
     LLM_PROVIDERS, DEFAULT_LLM,
+    DOC_TYPE_LABELS,
 )
 from voice import voice_client
 from voice.voice_client import VoiceServiceError
@@ -354,9 +357,41 @@ def _show_fig(fig: go.Figure, key: str = None) -> None:
     )
 
 
+def part_label(doc_type) -> str:
+    return DOC_TYPE_LABELS.get(doc_type, f"Type {doc_type}")
+
+
+def describe_filters(filters: dict) -> str:
+    """'Searching 2025 · Part 1 · Issue 10', or all documents."""
+    if not filters:
+        return "Searching all documents"
+    bits = []
+    if filters.get("year") is not None:
+        bits.append(str(filters["year"]))
+    if filters.get("doc_type") is not None:
+        bits.append(part_label(filters["doc_type"]))
+    if filters.get("issue") is not None:
+        bits.append(f"Issue {issue_display(filters['issue'])}")
+    return "Searching " + " · ".join(bits)
+
+
+def hit_origin(hit: dict) -> str:
+    """'2025 · Part 1 · Issue 10' for a retrieved chunk, else its file name."""
+    if hit.get("year") is None:
+        return str(hit.get("source_name", "?"))
+    bits = [str(hit["year"])]
+    if hit.get("doc_type") is not None:
+        bits.append(part_label(hit["doc_type"]))
+    if hit.get("issue") is not None:
+        bits.append(f"Issue {issue_display(hit['issue'])}")
+    return " · ".join(bits)
+
+
 def render_debug_panel(debug: dict) -> None:
     with st.expander("Retrieval debug", icon=":material/manage_search:"):
         st.write(f"**Search query:** `{debug.get('search_query', '')}`")
+        if "filters" in debug:
+            st.write(f"**Filters:** {describe_filters(debug['filters'])}")
         st.write(f"**Intent:** `{debug.get('intent', '?')}`")
         st.write(f"**Embedding:** `{debug.get('embedding_model_key', '?')}`")
         st.write(f"**LLM:** `{debug.get('llm_key', '?')}`")
@@ -385,7 +420,7 @@ def render_debug_panel(debug: dict) -> None:
                 continue
 
             label = (
-                f"#{hit['rank']} · {hit['source_name']} · p.{hit['page']} · "
+                f"#{hit['rank']} · {hit_origin(hit)} · p.{hit['page']} · "
                 f"score={hit['score']:.3f} · {hit.get('content_type', 'text')}"
             )
             with st.expander(label):
@@ -559,6 +594,38 @@ with st.sidebar:
 
     if selected_model_key != st.session_state.embedding_model_key:
         st.session_state.embedding_model_key = selected_model_key
+
+    # ----- Search filters (year, gazette part, issue) -----
+    sidebar_section("Search filters")
+    filter_opts = available_filters()
+    year_options = [None] + filter_opts["years"]
+    part_options = [None] + filter_opts["doc_types"]
+    # Reset a choice that the loaded collection no longer has.
+    if st.session_state.get("flt_year") not in year_options:
+        st.session_state.flt_year = None
+    if st.session_state.get("flt_part") not in part_options:
+        st.session_state.flt_part = None
+    flt_year = st.selectbox(
+        "Year", year_options, key="flt_year",
+        format_func=lambda y: "All years" if y is None else str(y),
+    )
+    flt_part = st.selectbox(
+        "Part", part_options, key="flt_part",
+        format_func=lambda t: "All parts" if t is None else part_label(t),
+    )
+    issue_options = [None] + issues_for(flt_year, flt_part)
+    if st.session_state.get("flt_issue") not in issue_options:
+        st.session_state.flt_issue = None  # that issue doesn't exist for this year/part
+    flt_issue = st.selectbox(
+        "Issue", issue_options, key="flt_issue",
+        format_func=lambda i: "All issues" if i is None else f"Issue {issue_display(i)}",
+    )
+    search_filters = {
+        k: v for k, v in
+        {"year": flt_year, "doc_type": flt_part, "issue": flt_issue}.items()
+        if v is not None
+    }
+    st.caption(describe_filters(search_filters))
 
     # ----- LLM Settings -----
     sidebar_section("Settings")
@@ -759,6 +826,7 @@ if prompt:
                     "messages": [HumanMessage(content=prompt)],
                     "use_expansion": use_expansion,
                     "top_k": top_k,
+                    "filters": search_filters,
                     "temperature": temperature,
                     "llm_key": st.session_state.llm_key,
                 },

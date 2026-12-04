@@ -158,8 +158,88 @@ def set_active_collection(
         bm25=bm25,
         collection=collection_name,
         embedding_model_key=embedding_model_key,
+        filter_options=_build_filter_options(all_chunks),
+        filter_cache={},
     )
     print(f"✅ Successfully loaded collection '{collection_name}' with {len(all_chunks)} chunks.")
+
+
+# ============================================================
+# METADATA FILTERS (year, doc_type = gazette part, issue)
+# ============================================================
+FILTER_FIELDS = ("year", "doc_type", "issue")
+
+
+def issue_display(issue) -> str:
+    """How an issue is shown: 15, '15m', and 'issue017m1' -> '17m1'."""
+    return re.sub(r"^issue0*", "", str(issue))
+
+
+def _issue_sort_key(issue):
+    """15 before '15m' before 16 (some issues are stored as strings like '15m')."""
+    shown = issue_display(issue)
+    m = re.match(r"(\d+)(.*)", shown)
+    return (int(m.group(1)), m.group(2)) if m else (10**9, shown)
+
+
+def _build_filter_options(chunks) -> dict:
+    years, doc_types, issues = set(), set(), {}
+    for c in chunks:
+        meta = c.metadata
+        year, doc_type, issue = meta.get("year"), meta.get("doc_type"), meta.get("issue")
+        if year is not None:
+            years.add(year)
+        if doc_type is not None:
+            doc_types.add(doc_type)
+        if year is not None and doc_type is not None and issue is not None:
+            issues.setdefault((year, doc_type), set()).add(issue)
+    return {
+        "years": sorted(years),
+        "doc_types": sorted(doc_types),
+        "issues": {k: sorted(v, key=_issue_sort_key) for k, v in issues.items()},
+    }
+
+
+def available_filters() -> dict:
+    """Years, doc_types and issues present in the loaded collection."""
+    return _state.get("filter_options") or {"years": [], "doc_types": [], "issues": {}}
+
+
+def issues_for(year=None, doc_type=None) -> list:
+    """Issues that exist for a year and part (None = any)."""
+    found = set()
+    for (y, t), values in available_filters()["issues"].items():
+        if (year is None or y == year) and (doc_type is None or t == doc_type):
+            found.update(values)
+    return sorted(found, key=_issue_sort_key)
+
+
+def _clean_filters(filters) -> dict:
+    return {k: v for k, v in (filters or {}).items() if k in FILTER_FIELDS and v is not None}
+
+
+def _matches(meta: dict, filters: dict) -> bool:
+    return all(meta.get(k) == v for k, v in filters.items())
+
+
+def _filtered_indices(filters):
+    """Indices of the chunks that pass the filters (None = no filter). Cached."""
+    filters = _clean_filters(filters)
+    if not filters:
+        return None
+    key = tuple(sorted((k, repr(v)) for k, v in filters.items()))
+    cache = _state.setdefault("filter_cache", {})
+    if key not in cache:
+        cache[key] = [i for i, c in enumerate(_state["chunks"]) if _matches(c.metadata, filters)]
+    return cache[key]
+
+
+def _chroma_where(filters):
+    """The same filters as a Chroma `where` clause (None = no filter)."""
+    clauses = [{k: v} for k, v in _clean_filters(filters).items()]
+    if not clauses:
+        return None
+    return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
 
 set_active_collection(COLLECTION_NAME, DEFAULT_EMBEDDING)
@@ -202,29 +282,33 @@ def _chunk_key(d: Document) -> str:
     return d.metadata.get("content_hash") or str(hash(d.page_content))
 
 
-def _bm25_search(query, max_k=TOTAL_CANDIDATES):
+def _bm25_search(query, max_k=TOTAL_CANDIDATES, filters=None):
     if _state["bm25"] is None:
         return []
     tokens = tokenize(query) or re.findall(r"[\u0600-\u06FF\w]+", query.lower())
     scores = _state["bm25"].get_scores(tokens)
-    top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:max_k]
+    allowed = _filtered_indices(filters)
+    pool = range(len(scores)) if allowed is None else allowed
+    top = sorted(pool, key=lambda i: scores[i], reverse=True)[:max_k]
     return [_state["chunks"][i] for i in top if scores[i] > 0]
 
 
-def hybrid_rerank_search(query, top_n=TOP_K, exclude=None):
+def hybrid_rerank_search(query, top_n=TOP_K, exclude=None, filters=None):
     """BM25 + vector candidates, reranked by the cross-encoder.
 
     exclude: chunk keys (see _chunk_key) to skip, so a retry searches
     different chunks than the ones already tried.
+    filters: {"year", "doc_type", "issue"} values to restrict the search to.
     """
     exclude = exclude or set()
+    filters = _clean_filters(filters)
 
     # Direct table lookup: "table 1" → return that chunk
     table_nums = re.findall(r"table\s*(\d+)", query.lower())
     if table_nums:
         matched, seen_hashes = [], set(exclude)
         for c in _state["chunks"]:
-            if c.metadata.get("content_type") != "table":
+            if c.metadata.get("content_type") != "table" or not _matches(c.metadata, filters):
                 continue
             if any(f"[TABLE {n}]" in c.page_content for n in table_nums):
                 h = _chunk_key(c)
@@ -236,7 +320,7 @@ def hybrid_rerank_search(query, top_n=TOP_K, exclude=None):
 
     # Excluded chunks still take top slots in both lists, so look further down.
     seen, candidates = set(exclude), []
-    for d in _bm25_search(query, max_k=TOTAL_CANDIDATES + len(exclude)):
+    for d in _bm25_search(query, max_k=TOTAL_CANDIDATES + len(exclude), filters=filters):
         if len(candidates) >= TOTAL_CANDIDATES:
             break
         k = _chunk_key(d)
@@ -247,7 +331,7 @@ def hybrid_rerank_search(query, top_n=TOP_K, exclude=None):
     need = max(0, TOTAL_CANDIDATES - len(candidates))
     if need > 0:
         for d in _state["vectorstore"].similarity_search(
-            query, k=need + len(candidates) + len(exclude)
+            query, k=need + len(candidates) + len(exclude), filter=_chroma_where(filters)
         ):
             if len(candidates) >= TOTAL_CANDIDATES:
                 break
@@ -291,6 +375,9 @@ def _hits_debug(results) -> list[dict]:
             "page": d.metadata.get("page", "?"),
             "source_url": d.metadata.get("source_url") or d.metadata.get("source"),
             "content_type": d.metadata.get("content_type", "text"),
+            "year": d.metadata.get("year"),
+            "doc_type": d.metadata.get("doc_type"),
+            "issue": d.metadata.get("issue"),
             "score": round(float(s), 4),
             "content": d.page_content,
         }
@@ -381,6 +468,7 @@ class RAGState(TypedDict):
     computed_result: str
     debug: dict
     seen_chunks: list   # keys of chunks already given to the LLM this turn
+    filters: dict       # {"year", "doc_type", "issue"} chosen in the sidebar
 
 
 # ============================================================
@@ -654,12 +742,14 @@ def retrieve_node(state: RAGState):
         "",
     )
     top_k = state.get("top_k", TOP_K)
-    results = hybrid_rerank_search(query, top_n=top_k)
+    filters = _clean_filters(state.get("filters"))
+    results = hybrid_rerank_search(query, top_n=top_k, filters=filters)
 
     context = _build_context(results) if results else "No relevant information found."
 
     debug = {
         "search_query": query,
+        "filters": filters,
         "embedding_model_key": _state.get("embedding_model_key"),
         "llm_key": state.get("llm_key", DEFAULT_LLM),
         "hits": _hits_debug(results),
@@ -843,7 +933,9 @@ def generate_answer_node(state: RAGState):
     # with a different form of the question each time.
     while _is_no_answer(answer) and len(attempts) < MAX_RETRIEVAL_ATTEMPTS:
         query = queries[len(attempts) % len(queries)]
-        results = hybrid_rerank_search(query, top_n=top_k * 2, exclude=seen)
+        results = hybrid_rerank_search(
+            query, top_n=top_k * 2, exclude=seen, filters=state.get("filters")
+        )
         if not results:
             attempts.append({"query": query, "hits": 0, "answered": False})
             continue

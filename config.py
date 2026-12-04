@@ -125,6 +125,9 @@ DOC_PATH = "data/2026Gzette.md"
 CHROMA_DIR = "./chroma_db_bge_m3_final_new_local"
 COLLECTION_NAME = "lebanese_gazette_bge_m3_final_new_local"
 
+# Search filters: gazette doc_type -> label shown in the UI
+DOC_TYPE_LABELS = {45: "Part 1", 46: "Part 2"}
+
 # Retrieval
 TOP_K = 3
 TOTAL_CANDIDATES = 15
