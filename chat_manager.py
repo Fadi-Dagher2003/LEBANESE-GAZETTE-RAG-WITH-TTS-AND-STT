@@ -101,12 +101,6 @@ def _get_memory_tables(db_path: str) -> list[str]:
         return []
     
 def delete_chat(thread_id: str, db_path: str = MEMORY_DB):
-    """Deletion disabled: does NOT touch chats.json or the database."""
-    print(f"[delete_chat] ignored request for thread {thread_id}")
-    return
-
-
-def delete_chat1(thread_id: str, db_path: str = MEMORY_DB):
     """Delete a chat from BOTH the registry and LangGraph memory.
 
     Detects the actual SQLite tables by inspecting the schema,

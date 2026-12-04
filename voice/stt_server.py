@@ -61,6 +61,15 @@ COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "int8")
 HOST = os.getenv("STT_HOST", "127.0.0.1")
 PORT = int(os.getenv("STT_PORT", "8001"))
 
+# Steers Arabic transcripts towards digits and gazette spelling. In an A/B test it
+# turned "اربعه ... الفين وخمسه وعشرين" into "4 ... 2025" and fixed "رغم" -> "رقم",
+# with no invented text. Set STT_INITIAL_PROMPT=0 to turn it off.
+INITIAL_PROMPT_AR = (
+    "سؤال عن الجريدة الرسمية اللبنانية: ما هو القرار رقم 4 لعام 2025؟ "
+    "المرسوم رقم 13150، العدد 15، المادة 12 من القانون رقم 123، مجلس الوزراء."
+)
+USE_INITIAL_PROMPT = os.getenv("STT_INITIAL_PROMPT", "1") != "0"
+
 # The model repo is missing this file; without it faster-whisper feeds
 # 80 mel bins instead of the 128 this model expects.
 PREPROCESSOR_CONFIG = {
@@ -134,9 +143,11 @@ def _transcribe_sync(audio_bytes: bytes, lang):
                 beam_size=5,
                 vad_filter=True,
                 condition_on_previous_text=False,
+                initial_prompt=INITIAL_PROMPT_AR if (lang == "ar" and USE_INITIAL_PROMPT) else None,
             )
             # The generator does the actual decoding; consume it inside the lock.
             text = " ".join(s.text.strip() for s in segments).strip()
+            text = text.rstrip("،,").strip()  # the prompt style sometimes leaves a trailing comma
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Could not transcribe audio: {e}")
 

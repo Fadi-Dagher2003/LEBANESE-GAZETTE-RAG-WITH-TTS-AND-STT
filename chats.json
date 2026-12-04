@@ -1,280 +1,31 @@
 {
-  "b6080671-aa41-4732-a6fe-633ebd8b8acb": {
-    "title": "New Chat",
-    "created": "2026-10-12T13:12:11.806824",
-    "embedding_model_key": null,
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "83d13249-386c-4797-babd-9679a3ddcae7": {
-    "title": "what is this document about",
-    "created": "2026-10-12T15:42:52.549016",
-    "embedding_model_key": "bge-large",
-    "collection_name": "multi_bge-large_1791800638_1400_200",
-    "source_documents": [
-      "usek_clean_v2.md"
-    ],
-    "llm_key": null
-  },
-  "1f9efa8b-9d03-4f25-b59d-c1b63266af18": {
-    "title": "who is joseph zalaket",
-    "created": "2026-10-17T23:38:18.278059",
-    "embedding_model_key": "bge-large",
-    "collection_name": "multi_bge-large_1791800638_1400_200",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "9c772396-9623-4454-8872-cc3de2e82cfe": {
-    "title": "who is joseph zalaket",
-    "created": "2026-10-19T17:55:48.472217",
-    "embedding_model_key": "bge-large",
-    "collection_name": "multi_bge-large_1792395700_1400_200",
-    "source_documents": [
-      "usek_clean_v2_new.md",
-      "corpus_clean2.md"
-    ],
-    "llm_key": null
-  },
-  "3d284254-2327-45db-8510-ea1aef2ee696": {
-    "title": "how many credits in computer e...",
-    "created": "2026-10-19T18:35:27.528720",
-    "embedding_model_key": "bge-large",
-    "collection_name": "multi_bge-large_1792395700_1400_200",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "36b68bea-bf80-406e-9a9f-041809a1887d": {
-    "title": "how many credits for computer ...",
-    "created": "2026-10-19T20:55:35.790607",
-    "embedding_model_key": "bge-large",
-    "collection_name": "multi_bge-large_1792395700_1400_200",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "7cb123f2-7a92-45a1-972f-a762073f3ebb": {
-    "title": "how many credits in computer e...",
-    "created": "2026-10-19T21:11:46.304447",
-    "embedding_model_key": "bge-large",
-    "collection_name": "multi_bge-large_1792395700_1400_200",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "71662bff-2ae4-4dc0-850d-911be86c590a": {
-    "title": "New Chat",
-    "created": "2026-10-19T21:16:17.352987",
-    "embedding_model_key": "bge-large",
-    "collection_name": "muti_bge-large_1792395700_1400_200",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "3b462c4d-b0f3-4401-97e5-763fc77e86b4": {
-    "title": "how many credits in computer e...",
-    "created": "2026-10-19T21:29:15.229754",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "c955f71f-9324-4c78-bdfe-6b1400f10de5": {
-    "title": "who is joseph zalaket",
-    "created": "2026-10-19T21:41:13.877201",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "7bbadb4b-1d37-4887-915e-f96cb1543e20": {
-    "title": "who is joseph zalaket",
-    "created": "2026-10-19T21:45:15.160424",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "49d0be72-e594-48e8-9b09-91ba0d140520": {
-    "title": "how many credits for computer ...",
-    "created": "2026-10-22T13:42:40.586055",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "a8c44cb9-1bfa-4061-8bff-6503e0b597b0": {
-    "title": "how many credits in computer e...",
-    "created": "2026-10-22T20:27:34.392117",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "37e2ce5b-74be-4e53-b704-df3a83b093b7": {
-    "title": "how many enginer majors are in...",
-    "created": "2026-10-23T16:14:57.637170",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "8867a850-0126-4147-9192-eba0e6e727f1": {
-    "title": "what is the finacial aid appli...",
-    "created": "2026-10-23T17:13:58.486289",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "cd569ce3-0642-4fa7-8c9b-68f5bac5ed2f": {
-    "title": "عن ماذا تتحدث هذه الوثيقة؟",
-    "created": "2026-11-03T23:02:07.689675",
-    "embedding_model_key": "bge-m3",
-    "collection_name": "multi_bge-m3_1793739005_1400_200",
-    "source_documents": [
-      "j2.md"
-    ],
-    "llm_key": null
-  },
-  "e08d6c02-ad90-4862-bc0c-a2717140f65e": {
-    "title": "what is this document about",
-    "created": "2026-11-04T10:38:52.176010",
-    "embedding_model_key": "bge-large",
-    "collection_name": "multi_bge-large_1793781133_1400_200",
-    "source_documents": [
-      "j4.md"
-    ],
-    "llm_key": null
-  },
-  "02abb61d-10d5-418d-afb9-ed8a38d5322c": {
-    "title": "what is this document about",
-    "created": "2026-11-05T16:59:30.840790",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "5008e9ac-195d-47de-85cc-c2f666b42ffd": {
-    "title": "what is this document about",
-    "created": "2026-11-05T19:38:44.651537",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "171ecdc4-4a65-4a96-b986-e78693247e9f": {
-    "title": "what is this document about",
-    "created": "2026-11-06T14:21:04.253646",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "1ea75fa8-77bf-426e-872c-8b2a379bcbaf": {
-    "title": "what is this document about",
-    "created": "2026-11-06T14:34:48.409842",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "c7bbe2cb-e255-46e2-9e19-cda5825ed15b": {
-    "title": "what this document about",
-    "created": "2026-11-06T15:05:59.342855",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "d5335f2c-33a7-4d31-b428-ad3807235588": {
-    "title": "what this document about",
-    "created": "2026-11-06T15:50:58.374471",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "1498b26b-7bac-4fc8-9384-3829ad2f9d96": {
-    "title": "does this contain lebanon",
-    "created": "2026-11-06T15:53:09.647462",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "365b02cc-ac5b-4ae0-90af-418b75e4530d": {
-    "title": "what is this document about",
-    "created": "2026-11-06T16:18:30.112904",
-    "embedding_model_key": "bge-large",
-    "collection_name": "html_only_v1",
-    "source_documents": [],
-    "llm_key": null
-  },
-  "8e9748d4-5772-4d64-914a-a4b3abde1372": {
-    "title": "what is this document about",
-    "created": "2026-11-06T16:33:21.484136",
-    "embedding_model_key": null,
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "003538c2-89fc-47d0-bd94-2dfe5feaefcd": {
-    "title": "New Chat",
-    "created": "2026-11-06T16:40:47.151315",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "bb7cde11-54b1-46b4-9844-8685350af340": {
-    "title": "what is this document about",
-    "created": "2026-11-06T16:40:49.493034",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "64df12b9-5b62-4b49-8350-fbcaf40a9534": {
-    "title": "what this document about",
-    "created": "2026-11-11T13:41:15.405907",
-    "embedding_model_key": "bge-large",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "7a0e0e01-31f1-49c5-a8ee-16afb74a4d2c": {
-    "title": "what ius thyis document about",
-    "created": "2026-11-13T16:23:43.731302",
-    "embedding_model_key": "bge-large",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "419684ea-4d2d-4907-8073-a0a3d7c6c761": {
-    "title": "قرار رقم 4 للهيئة المنظمة للات...",
-    "created": "2026-11-13T16:56:36.442571",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "5f42de56-3a52-4f6f-a9dc-83cb608a212f": {
-    "title": "New Chat",
-    "created": "2026-12-02T18:01:46.219805",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
-  "c20a3f19-6a6a-4989-b334-c1dccae2e475": {
-    "title": "علي ماذا يحتوي هذا الملف؟",
-    "created": "2026-12-02T18:04:28.089131",
-    "embedding_model_key": "bge-m3",
-    "collection_name": null,
-    "source_documents": [],
-    "llm_key": null
-  },
   "a6712e93-d6a2-4296-8d3e-9437eaa4a679": {
     "title": "2025",
     "created": "2026-12-04T09:00:06.447437",
+    "embedding_model_key": "bge-m3",
+    "collection_name": null,
+    "source_documents": [],
+    "llm_key": null
+  },
+  "8e38151a-ae0a-4139-a5fc-4c9841afc955": {
+    "title": "الجريده الرسميه العدد 45",
+    "created": "2026-12-04T10:51:44.292213",
+    "embedding_model_key": "bge-m3",
+    "collection_name": null,
+    "source_documents": [],
+    "llm_key": null
+  },
+  "5f1d1334-0c0d-4bb5-81a4-e0bbf6cacce3": {
+    "title": "الجريد الرسمي العدد 50",
+    "created": "2026-12-04T11:11:52.381316",
+    "embedding_model_key": "bge-m3",
+    "collection_name": null,
+    "source_documents": [],
+    "llm_key": null
+  },
+  "d3cd9d50-bf51-4376-acc0-94fe21a2b546": {
+    "title": "القرار رقم 4 للهيئة المنظمة لل...",
+    "created": "2026-12-04T15:26:42.322286",
     "embedding_model_key": "bge-m3",
     "collection_name": null,
     "source_documents": [],

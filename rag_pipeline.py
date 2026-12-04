@@ -6,6 +6,8 @@ import pandas as pd
 from typing import TypedDict, Annotated
 import chromadb
 from rank_bm25 import BM25Okapi
+
+from arabic_numbers import numbers_to_digits
 from sentence_transformers import CrossEncoder
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
@@ -293,15 +295,18 @@ def _bm25_search(query, max_k=TOTAL_CANDIDATES, filters=None):
     return [_state["chunks"][i] for i in top if scores[i] > 0]
 
 
-def hybrid_rerank_search(query, top_n=TOP_K, exclude=None, filters=None):
+def hybrid_rerank_search(query, top_n=TOP_K, exclude=None, filters=None, keyword_extra=None):
     """BM25 + vector candidates, reranked by the cross-encoder.
 
     exclude: chunk keys (see _chunk_key) to skip, so a retry searches
     different chunks than the ones already tried.
     filters: {"year", "doc_type", "issue"} values to restrict the search to.
+    keyword_extra: more words for BM25 only (e.g. the user's original wording
+    next to the rewritten query); the vector search and reranker use `query`.
     """
     exclude = exclude or set()
     filters = _clean_filters(filters)
+    keyword_query = f"{query} {keyword_extra}" if keyword_extra and keyword_extra != query else query
 
     # Direct table lookup: "table 1" → return that chunk
     table_nums = re.findall(r"table\s*(\d+)", query.lower())
@@ -320,7 +325,7 @@ def hybrid_rerank_search(query, top_n=TOP_K, exclude=None, filters=None):
 
     # Excluded chunks still take top slots in both lists, so look further down.
     seen, candidates = set(exclude), []
-    for d in _bm25_search(query, max_k=TOTAL_CANDIDATES + len(exclude), filters=filters):
+    for d in _bm25_search(keyword_query, max_k=TOTAL_CANDIDATES + len(exclude), filters=filters):
         if len(candidates) >= TOTAL_CANDIDATES:
             break
         k = _chunk_key(d)
@@ -444,7 +449,8 @@ def _closest_passages_answer(hits: list[dict], question: str) -> str:
 
 def _retry_queries(search_query: str, question: str) -> list[str]:
     """Query variants for retries: expanded query, original question, bare keywords."""
-    variants = [search_query, question, " ".join(tokenize(question))]
+    question = numbers_to_digits(question)
+    variants = [numbers_to_digits(search_query or ""), question, " ".join(tokenize(question))]
     out = []
     for v in variants:
         v = (v or "").strip()
@@ -660,21 +666,40 @@ def _build_chart_data(result, chart_type: str, title: str):
 # ============================================================
 # GRAPH NODES
 # ============================================================
+_EXPANSION_SYSTEM = (
+    "You turn a user's question about the Lebanese Official Gazette into ONE standalone search query.\n"
+    "Rules:\n"
+    "- If the question is in Arabic (formal or Lebanese dialect), write the query in formal Arabic (MSA), "
+    "e.g. شو -> ما, في شي -> هل يوجد. If it is in English, keep it in English.\n"
+    "- Use the chat history only to resolve pronouns and follow-ups (e.g. 'and the second one?').\n"
+    "- Write ALL numbers as Western digits: اربعه -> 4, الفين وخمسه وعشرين -> 2025, "
+    "العدد الخامس عشر -> العدد 15.\n"
+    "- The question may come from speech recognition. Fix its errors: missing hamza (اريد -> أريد), "
+    "ه written for ة (الجريده -> الجريدة), words wrongly joined or split (شوفي -> شو في), and a word that "
+    "was clearly misheard (رغم -> رقم before a number).\n"
+    "- Keep names, decree/law/issue numbers and dates exactly. Do NOT add page numbers, table numbers, "
+    "or anything the user did not ask.\n"
+    "Return ONLY the query, on one line, with no explanation."
+)
+
+
 def expand_query_node(state: RAGState):
+    """Rewrite the question into a clean search query (MSA, digits, typos fixed).
+
+    Runs on every question when query expansion is on, including the first
+    one of a chat. Any failure falls back to the question itself.
+    """
     last_user = next(
         (m.content for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
         "",
     )
-    if not state.get("use_expansion", True) or len(state["messages"]) < 2:
-        return {"search_query": last_user}
+    fallback = numbers_to_digits(last_user)
+    if not state.get("use_expansion", True) or not last_user.strip():
+        return {"search_query": fallback}
 
-    llm = _get_llm(state.get("temperature", 0.1), state.get("llm_key", DEFAULT_LLM))
+    llm = _get_llm(0.0, state.get("llm_key", DEFAULT_LLM))
     qe_prompt = ChatPromptTemplate.from_messages([
-        ("system",
-         "You rewrite user questions into standalone search queries. "
-         "Use chat history to resolve pronouns. "
-         "CRITICAL: Do NOT add table numbers, page numbers, or document references. "
-         "Return ONLY the rewritten query, no explanation."),
+        ("system", _EXPANSION_SYSTEM),
         MessagesPlaceholder("chat_history"),
         ("human", "{question}"),
     ])
@@ -683,16 +708,20 @@ def expand_query_node(state: RAGState):
     try:
         r = qe_chain.invoke({
             "question": last_user,
-            "chat_history": state["messages"][:-1],
+            "chat_history": state["messages"][:-1][-6:],  # recent turns are enough for follow-ups
         }).strip()
         half = len(r) // 2
         if r[:half].strip() == r[half:].strip():
             r = r[:half].strip()
-        search_query = r.split("\n")[0].strip() or last_user
-    except Exception:
-        search_query = last_user
+        search_query = r.split("\n")[0].strip().strip('"«»')
+    except Exception as e:
+        print(f"[rag] query expansion failed: {e}")
+        search_query = ""
 
-    return {"search_query": search_query}
+    # Guard against empty or runaway rewrites.
+    if not search_query or len(search_query) > 3 * len(last_user) + 40:
+        search_query = fallback
+    return {"search_query": numbers_to_digits(search_query)}
 
 
 def classify_intent_node(state: RAGState):
@@ -737,18 +766,21 @@ def reset_turn_node(state: RAGState):
     }
 
 def retrieve_node(state: RAGState):
-    query = state.get("search_query") or next(
+    question = next(
         (m.content for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
         "",
     )
+    query = numbers_to_digits(state.get("search_query") or question)
     top_k = state.get("top_k", TOP_K)
     filters = _clean_filters(state.get("filters"))
-    results = hybrid_rerank_search(query, top_n=top_k, filters=filters)
+    # BM25 also gets the user's own words, so a weak rewrite can't hide a keyword hit.
+    results = hybrid_rerank_search(query, top_n=top_k, filters=filters, keyword_extra=question)
 
     context = _build_context(results) if results else "No relevant information found."
 
     debug = {
         "search_query": query,
+        "original_question": question,
         "filters": filters,
         "embedding_model_key": _state.get("embedding_model_key"),
         "llm_key": state.get("llm_key", DEFAULT_LLM),
@@ -934,7 +966,8 @@ def generate_answer_node(state: RAGState):
     while _is_no_answer(answer) and len(attempts) < MAX_RETRIEVAL_ATTEMPTS:
         query = queries[len(attempts) % len(queries)]
         results = hybrid_rerank_search(
-            query, top_n=top_k * 2, exclude=seen, filters=state.get("filters")
+            query, top_n=top_k * 2, exclude=seen, filters=state.get("filters"),
+            keyword_extra=last_user,
         )
         if not results:
             attempts.append({"query": query, "hits": 0, "answered": False})

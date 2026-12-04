@@ -46,7 +46,7 @@ print("Power throttling disabled:", disable_power_throttling())
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REFERENCE_AUDIO = os.getenv(
-    "TTS_REFERENCE_AUDIO", os.path.join(PROJECT_ROOT, "melissa.wav")
+    "TTS_REFERENCE_AUDIO", os.path.join(PROJECT_ROOT, "fadi.wav")
 )
 HOST = os.getenv("TTS_HOST", "127.0.0.1")
 PORT = int(os.getenv("TTS_PORT", "8002"))

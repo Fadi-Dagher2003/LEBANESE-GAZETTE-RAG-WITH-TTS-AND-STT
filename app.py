@@ -21,6 +21,7 @@ from config import (
     LLM_PROVIDERS, DEFAULT_LLM,
     DOC_TYPE_LABELS,
 )
+from arabic_numbers import numbers_to_digits
 from voice import voice_client
 from voice.voice_client import VoiceServiceError
 from gazette_theme import (
@@ -82,7 +83,8 @@ def transcribe_recording(audio_file) -> Optional[str]:
     if not text:
         st.warning("🎤 I couldn't hear any speech in that recording. Please try again.")
         return None
-    return text
+    # Whisper sometimes spells numbers out ("رقم اربعه"); the documents use digits.
+    return numbers_to_digits(text)
 
 
 def play_answer_audio(text: str, cache_key: tuple) -> None:
@@ -390,6 +392,9 @@ def hit_origin(hit: dict) -> str:
 def render_debug_panel(debug: dict) -> None:
     with st.expander("Retrieval debug", icon=":material/manage_search:"):
         st.write(f"**Search query:** `{debug.get('search_query', '')}`")
+        original = debug.get("original_question")
+        if original and original.strip() != str(debug.get("search_query", "")).strip():
+            st.write(f"**Original question:** `{original}`")
         if "filters" in debug:
             st.write(f"**Filters:** {describe_filters(debug['filters'])}")
         st.write(f"**Intent:** `{debug.get('intent', '?')}`")
@@ -630,7 +635,11 @@ with st.sidebar:
     # ----- LLM Settings -----
     sidebar_section("Settings")
     with st.expander("Retrieval & generation", icon=":material/tune:"):
-        use_expansion = st.checkbox("Query expansion", value=False)
+        use_expansion = st.checkbox(
+            "Query expansion", value=True,
+            help="Rewrites each question into a clean formal-Arabic search query: "
+                 "numbers as digits, dialect and speech-recognition typos fixed.",
+        )
         top_k = st.slider("Top-K chunks", 1, 10, 3)
         temperature = st.slider("Temperature", 0.0, 1.0, 0.1, 0.05)
         show_debug = st.checkbox("Show retrieval debug", value=True)
@@ -751,6 +760,7 @@ if current_meta:
     render_sources_strip(
         current_meta.get("source_documents") or [],
         current_meta.get("embedding_model_key", "?"),
+        _state.get("collection"),  # the collection search actually uses
     )
 
 

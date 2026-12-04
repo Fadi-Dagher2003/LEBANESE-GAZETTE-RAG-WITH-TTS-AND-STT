@@ -274,6 +274,15 @@ _CSS = """
   text-transform: uppercase; letter-spacing: 0.16em; font-size: 0.68rem;
 }
 .sources .docs { flex: 1; }
+.collection {
+  display: flex; align-items: baseline; gap: 0.8rem;
+  font-size: 0.9rem; color: var(--ink-soft); padding: 0 0 0.35rem;
+}
+.collection .label {
+  font-family: var(--head); font-weight: 700; color: var(--red);
+  text-transform: uppercase; letter-spacing: 0.16em; font-size: 0.68rem;
+}
+.collection code { font-size: 0.8rem; background: #FFFDF7; word-break: break-all; }
 .sources .model {
   font-size: 0.78rem; border: 1px solid var(--rule); padding: 0.05rem 0.5rem;
   background: #FFFDF7; white-space: nowrap;
@@ -411,15 +420,21 @@ def render_masthead() -> None:
     st.markdown("".join(parts), unsafe_allow_html=True)
 
 
-def render_sources_strip(docs: list[str], model: str) -> None:
-    """The documents and embedding model of the open chat."""
+def render_sources_strip(docs: list[str], model: str, collection: str | None = None) -> None:
+    """The collection, documents and embedding model of the open chat."""
     names = (
         " · ".join(html.escape(d) for d in docs)
         if docs
         else "<em>No documents linked to this chat</em>"
     )
+    coll = (
+        f'<div class="collection"><span class="label">Collection</span>'
+        f'<code>{html.escape(collection)}</code></div>'
+        if collection
+        else ""
+    )
     st.markdown(
-        f'<div class="sources"><span class="label">Sources</span>'
+        f'{coll}<div class="sources"><span class="label">Sources</span>'
         f'<span class="docs">{names}</span>'
         f'<span class="model">{html.escape(model)}</span></div>',
         unsafe_allow_html=True,
